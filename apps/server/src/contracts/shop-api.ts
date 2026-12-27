@@ -55,50 +55,81 @@ export const apiErrorSchema = z.object({
 });
 export type ApiError = z.infer<typeof apiErrorSchema>;
 
+export const createOrderBodySchema = z.strictObject({
+  productId: z.string().min(1),
+  quantity: z.number().int().min(1).max(100),
+});
+export const amountBodySchema = z.strictObject({ amount: money });
+
 export interface Operation {
+  summary: string;
   method: 'GET' | 'POST';
   path: string;
   changesState: boolean;
+  bodySchema?: z.ZodType;
+  successStatus: number;
   successSchema: z.ZodType;
+  errorStatuses: readonly number[];
 }
 
 /** The only requests the engine can make. Callers choose an ID, never a URL. */
 export const operations = {
   listProducts: {
+    summary: 'List products and their stock',
     method: 'GET',
     path: '/products',
     changesState: false,
+    successStatus: 200,
     successSchema: z.array(productSchema),
+    errorStatuses: [],
   },
   createOrder: {
+    summary: 'Create an order',
     method: 'POST',
     path: '/orders',
     changesState: true,
+    bodySchema: createOrderBodySchema,
+    successStatus: 201,
     successSchema: orderSchema,
+    errorStatuses: [400, 401, 404, 409],
   },
   getOrder: {
+    summary: 'Read an order',
     method: 'GET',
     path: '/orders/{id}',
     changesState: false,
+    successStatus: 200,
     successSchema: orderSchema,
+    errorStatuses: [401, 403, 404],
   },
   createPayment: {
+    summary: 'Pay for an order',
     method: 'POST',
     path: '/orders/{id}/payments',
     changesState: true,
+    bodySchema: amountBodySchema,
+    successStatus: 201,
     successSchema: paymentSchema,
+    errorStatuses: [400, 401, 403, 404, 409, 422],
   },
   getPayment: {
+    summary: 'Read a payment and its refunds',
     method: 'GET',
     path: '/payments/{id}',
     changesState: false,
+    successStatus: 200,
     successSchema: paymentDetailsSchema,
+    errorStatuses: [401, 403, 404],
   },
   createRefund: {
+    summary: 'Refund all or part of a payment',
     method: 'POST',
     path: '/payments/{id}/refunds',
     changesState: true,
+    bodySchema: amountBodySchema,
+    successStatus: 201,
     successSchema: refundSchema,
+    errorStatuses: [400, 401, 403, 404, 409],
   },
 } as const satisfies Record<string, Operation>;
 

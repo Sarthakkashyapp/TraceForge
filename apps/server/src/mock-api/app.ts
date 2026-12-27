@@ -1,17 +1,18 @@
 import express, { type ErrorRequestHandler, type Express, type Request } from 'express';
-import { z } from 'zod';
-import { mockUserSchema, type ApiError, type MockUser, type Order } from '../contracts/shop-api.js';
+import type { z } from 'zod';
+import {
+  amountBodySchema,
+  createOrderBodySchema,
+  mockUserSchema,
+  type ApiError,
+  type MockUser,
+  type Order,
+} from '../contracts/shop-api.js';
 import { createOrder, getOwnedOrder } from './orders.js';
 import { createPayment, getPaymentDetails } from './payments.js';
 import { createRefund } from './refunds.js';
 import { ShopError } from './shop-error.js';
 import type { ShopState, StoredOrder } from './shop-state.js';
-
-const createOrderBody = z.strictObject({
-  productId: z.string().min(1),
-  quantity: z.number().int().min(1).max(100),
-});
-const amountBody = z.strictObject({ amount: z.number().int().positive() });
 
 function parseBody<T>(schema: z.ZodType<T>, body: unknown): T {
   const result = schema.safeParse(body);
@@ -65,7 +66,7 @@ export function createMockApi(state: ShopState): Express {
 
   app.post('/orders', (req, res) => {
     const user = requireUser(req);
-    const order = createOrder(state, user, parseBody(createOrderBody, req.body));
+    const order = createOrder(state, user, parseBody(createOrderBodySchema, req.body));
     res.status(201).json(toPublicOrder(order));
   });
 
@@ -75,7 +76,7 @@ export function createMockApi(state: ShopState): Express {
 
   app.post('/orders/:id/payments', (req, res) => {
     const user = requireUser(req);
-    const { amount } = parseBody(amountBody, req.body);
+    const { amount } = parseBody(amountBodySchema, req.body);
     res.status(201).json(createPayment(state, user, req.params.id, amount));
   });
 
@@ -85,7 +86,7 @@ export function createMockApi(state: ShopState): Express {
 
   app.post('/payments/:id/refunds', (req, res) => {
     const user = requireUser(req);
-    const { amount } = parseBody(amountBody, req.body);
+    const { amount } = parseBody(amountBodySchema, req.body);
     res.status(201).json(createRefund(state, user, req.params.id, amount));
   });
 
