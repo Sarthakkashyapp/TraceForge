@@ -1,0 +1,16 @@
+# Private reference documents (resume and assignment)
+reference/
+
+# Secrets and local settings
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+
+# Dependencies and generated files
+node_modules/
+dist/
+.next/
+coverage/
+*.tsbuildinfo
+*.log
