@@ -1,0 +1,18 @@
+# Render Blueprint for the TraceForge backend. It contains no secrets.
+services:
+  - type: web
+    name: traceforge-api
+    runtime: node
+    plan: free
+    # TypeScript is a development dependency and is needed to build.
+    buildCommand: npm ci --include=dev --workspace @traceforge/server && npm run build --workspace @traceforge/server
+    startCommand: npm run start --workspace @traceforge/server
+    healthCheckPath: /api/health
+    # Deployments start only when we ask for one.
+    autoDeployTrigger: 'off'
+    envVars:
+      - key: NODE_VERSION
+        value: 22.12.0
+      # The website address. Render asks for it when the service is created.
+      - key: WEB_ORIGIN
+        sync: false
