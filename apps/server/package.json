@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev:mock": "tsx src/mock-api/dev-server.ts",
+    "demo:proof": "tsx scripts/prove-duplicate-refund.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json"
