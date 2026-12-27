@@ -1,5 +1,12 @@
 import { z } from 'zod';
 
+/** A setting that may be missing. Blank counts as missing. */
+const optionalSetting = z
+  .string()
+  .trim()
+  .transform((value) => value || undefined)
+  .optional();
+
 const configSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   /** The only website whose browser code may call this API. */
@@ -7,6 +14,15 @@ const configSchema = z.object({
     .url({ protocol: /^https?$/ })
     .default('http://localhost:3000')
     .transform((url) => new URL(url).origin),
+  GEMINI_API_KEY: optionalSetting,
+  GEMINI_MODEL: z
+    .string()
+    .regex(/^gemini-[a-z0-9.-]+$/)
+    .default('gemini-3.5-flash-lite'),
+  /** Turns on the protected Gemini check. Leave it unset to keep the check off. */
+  GEMINI_CHECK_TOKEN: optionalSetting.refine((token) => !token || token.length >= 32, {
+    error: 'Must be at least 32 characters',
+  }),
 });
 export type Config = z.infer<typeof configSchema>;
 

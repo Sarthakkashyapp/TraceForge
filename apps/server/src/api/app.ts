@@ -21,6 +21,7 @@ const handleError: ErrorRequestHandler = (error, _req, res, next) => {
 export function createApi(
   config: Pick<Config, 'WEB_ORIGIN'>,
   stream: RequestHandler = streamCheck(),
+  geminiCheck?: RequestHandler,
 ): Express {
   const specification = buildOpenApiDocument();
   const app = express();
@@ -35,6 +36,7 @@ export function createApi(
     res.json(specification);
   });
   app.get('/api/stream-check', stream);
+  if (geminiCheck) app.post('/api/internal/gemini-check', geminiCheck);
 
   app.use((_req, res) => {
     res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Route not found.' } });
