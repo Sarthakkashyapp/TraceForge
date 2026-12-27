@@ -7,10 +7,8 @@ import {
 } from '../src/engine/invariants.js';
 import { createTrackedState } from '../src/engine/state-tracker.js';
 import { runWorkflow } from '../src/engine/workflow-runner.js';
-import type { WorkflowStepInput } from '../src/engine/workflow.js';
-import { createOrder, payOrder, refund, useFakeApi, useSandbox } from './helpers.js';
+import { createOrder, listProducts, payOrder, refund, useFakeApi, useSandbox } from './helpers.js';
 
-const listProducts: WorkflowStepInput = { operationId: 'listProducts', actor: 'userA' };
 const rules = [REFUND_WITHIN_PAYMENT];
 
 describe('invariant checker', () => {

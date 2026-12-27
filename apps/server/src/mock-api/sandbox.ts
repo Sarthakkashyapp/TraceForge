@@ -1,10 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { createMockApi } from './app.js';
 import { createShopState, NO_BUGS, type SeededBugs } from './shop-state.js';
 
-/** What callers receive: an address and a way to stop. Never the bug settings. */
+/** What callers receive: an ID, an address and a way to stop. Never the bug settings. */
 export interface Sandbox {
+  id: string;
   baseUrl: string;
   close(): Promise<void>;
 }
@@ -19,6 +21,7 @@ export async function startSandbox(bugs: SeededBugs = NO_BUGS, port = 0): Promis
   const { port: actualPort } = server.address() as AddressInfo;
 
   return {
+    id: `sbx_${randomUUID()}`,
     baseUrl: `http://127.0.0.1:${actualPort}`,
     close: () =>
       new Promise((resolve, reject) => {

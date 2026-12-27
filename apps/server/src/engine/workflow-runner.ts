@@ -25,6 +25,8 @@ export interface WorkflowResult {
   history: ExecutionRecord[];
   checks: InvariantCheck[];
   state: TrackedState;
+  /** The real value of each placeholder in this run. */
+  bindings: Record<string, unknown>;
 }
 
 /** Runs steps in order and checks every rule after each response. */
@@ -44,6 +46,7 @@ export async function runWorkflow(options: {
     history,
     checks,
     state,
+    bindings: Object.fromEntries(bindings),
   });
 
   // Validate everything first, so a bad later step cannot leave a half-run workflow.

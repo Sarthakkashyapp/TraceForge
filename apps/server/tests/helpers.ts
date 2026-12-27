@@ -36,6 +36,17 @@ export const payOrder: WorkflowStepInput = {
   body: { amount: 1000 },
   capture: { '$payment.id': 'response.id' },
 };
+export const listProducts: WorkflowStepInput = { operationId: 'listProducts', actor: 'userA' };
+export const readOrder: WorkflowStepInput = {
+  operationId: 'getOrder',
+  actor: 'userA',
+  pathParams: { id: '$order.id' },
+};
+export const readPayment: WorkflowStepInput = {
+  operationId: 'getPayment',
+  actor: 'userA',
+  pathParams: { id: '$payment.id' },
+};
 export const refund = (amount: number): WorkflowStepInput => ({
   operationId: 'createRefund',
   actor: 'userA',
