@@ -142,7 +142,7 @@ describe('untrusted API responses', () => {
 });
 
 describe('architecture boundary', () => {
-  it.each(['engine', 'contracts'])('%s never refers to the mock shop or its bugs', (folder) => {
+  it.each(['engine', 'contracts', 'policy', 'mcp'])('%s never refers to the mock shop or its bugs', (folder) => {
     const directory = new URL(`../src/${folder}/`, import.meta.url);
     for (const file of readdirSync(directory)) {
       const source = readFileSync(new URL(file, directory), 'utf8');

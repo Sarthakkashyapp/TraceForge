@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { apiErrorSchema, mockUserSchema, operations, type Operation } from './shop-api.js';
 
 /** OpenAPI 3.1 uses standard JSON Schema, which Zod can produce directly. */
-function toJsonSchema(schema: z.ZodType, io: 'input' | 'output') {
+export function toJsonSchema(schema: z.ZodType, io: 'input' | 'output') {
   const { $schema: _dialect, ...jsonSchema } = z.toJSONSchema(schema, { io });
   return jsonSchema;
 }
