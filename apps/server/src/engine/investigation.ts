@@ -1,8 +1,11 @@
 import { operations } from '../contracts/shop-api.js';
 import type { Bindings } from './bindings.js';
-import { ExecutionError, type ExecutionErrorCode } from './execution-error.js';
+import { ExecutionError, NOT_SENT, type ExecutionErrorCode } from './execution-error.js';
 import { executeStep, type ExecutionRecord } from './executor.js';
 import { checkInvariant, type InvariantResult, type InvariantRule } from './invariants.js';
+import type { ProofResult } from './proof.js';
+import type { ReplayPlan } from './replay-steps.js';
+import type { ReplayRecord } from './replay.js';
 import { createTrackedState, trackExecution, type TrackedState } from './state-tracker.js';
 import { DEFAULT_LIMITS, type ExecutionLimits, type WorkflowStep } from './workflow.js';
 
@@ -16,13 +19,6 @@ export interface Attempt {
   error: { code: ExecutionErrorCode; message: string } | null;
   checks: InvariantResult[];
 }
-
-/** These errors happen before anything is sent, so the API cannot have changed. */
-const NOT_SENT: ReadonlySet<ExecutionErrorCode> = new Set([
-  'INVALID_STEP',
-  'UNKNOWN_BINDING',
-  'INVALID_PATH_PARAMETER',
-]);
 
 function outcomeIsUncertain({ step, record, error }: Omit<Attempt, 'checks'>): boolean {
   if (!operations[step.operationId].changesState) return false;
@@ -38,11 +34,14 @@ function outcomeIsUncertain({ step, record, error }: Omit<Attempt, 'checks'>): b
  */
 export class Investigation {
   readonly state: TrackedState = createTrackedState();
+  /** Full evidence of replays and proofs. Each plan maps back to this run's step numbers. */
+  readonly replays: { plan: ReplayPlan; replay: ReplayRecord }[] = [];
+  readonly proofs: { plan: ReplayPlan; proof: ProofResult }[] = [];
+  readonly rules: readonly InvariantRule[];
+  readonly limits: ExecutionLimits;
   readonly #attempts: Attempt[] = [];
   readonly #bindings: Bindings = new Map();
   readonly #baseUrl: string;
-  readonly #rules: readonly InvariantRule[];
-  readonly #limits: ExecutionLimits;
   /** The first state-changing request whose result we do not know. */
   #uncertainAttempt: number | null = null;
   #lastRun: Promise<unknown> = Promise.resolve();
@@ -54,8 +53,8 @@ export class Investigation {
     limits?: Partial<Omit<ExecutionLimits, 'maxRequests'>>;
   }) {
     this.#baseUrl = options.baseUrl;
-    this.#rules = structuredClone(options.rules);
-    this.#limits = { ...DEFAULT_LIMITS, ...options.limits };
+    this.rules = structuredClone(options.rules);
+    this.limits = { ...DEFAULT_LIMITS, ...options.limits };
   }
 
   get attempts(): readonly Attempt[] {
@@ -79,7 +78,7 @@ export class Investigation {
    * a missing response cannot undo refunds that were already observed.
    */
   checkRules(): InvariantResult[] {
-    return this.#rules.map((rule) => {
+    return this.rules.map((rule) => {
       const result = checkInvariant(rule, this.state);
       if (result.status !== 'passed' || this.#uncertainAttempt === null) return result;
       return {
@@ -99,7 +98,7 @@ export class Investigation {
         stepNumber: number,
         step,
         bindings: this.#bindings,
-        limits: this.#limits,
+        limits: this.limits,
       });
     } catch (cause) {
       if (!(cause instanceof ExecutionError)) throw cause;

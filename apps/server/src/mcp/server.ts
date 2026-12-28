@@ -3,14 +3,12 @@ import { operationIdSchema, operations, type Operation } from '../contracts/shop
 import { toJsonSchema } from '../contracts/openapi.js';
 import { ExecutionError } from '../engine/execution-error.js';
 import type { Investigation } from '../engine/investigation.js';
-import { PolicyError, type PolicyGuard } from '../policy/policy-guard.js';
+import { PolicyError } from '../policy/policy-guard.js';
+import { minimizeRun, ProofRequestError, replayRun, type ProofContext } from './proof-tools.js';
 import { tools, type ToolError, type ToolName, type ToolOutput } from './tools.js';
 
-export interface ToolServerOptions {
-  /** This run's evidence and sandbox address. The backend keeps it; the agent never holds it. */
-  investigation: Investigation;
-  guard: PolicyGuard;
-}
+/** One run's evidence, limits and sandboxes. The backend keeps them; the agent never holds them. */
+export type ToolServerOptions = ProofContext;
 
 function listOperations(): ToolOutput<'list_operations'> {
   return tools.list_operations.outputSchema.parse({
@@ -48,7 +46,11 @@ function describeState(investigation: Investigation): ToolOutput<'get_workflow_s
 }
 
 function toToolError(error: unknown): ToolError {
-  if (error instanceof PolicyError || error instanceof ExecutionError) {
+  if (
+    error instanceof PolicyError ||
+    error instanceof ExecutionError ||
+    error instanceof ProofRequestError
+  ) {
     return { code: error.code, message: error.message };
   }
   // The real message could contain internal details, so it stays in our log.
@@ -69,7 +71,8 @@ async function respond<Name extends ToolName>(
 }
 
 /** Creates the MCP server for one run. */
-export function createToolServer({ investigation, guard }: ToolServerOptions): McpServer {
+export function createToolServer(context: ToolServerOptions): McpServer {
+  const { investigation, guard } = context;
   const server = new McpServer({ name: 'traceforge-tools', version: '0.1.0' });
 
   server.registerTool('list_operations', tools.list_operations, () =>
@@ -91,6 +94,14 @@ export function createToolServer({ investigation, guard }: ToolServerOptions): M
 
   server.registerTool('get_workflow_state', tools.get_workflow_state, () =>
     respond<'get_workflow_state'>(() => describeState(investigation)),
+  );
+
+  server.registerTool('replay_workflow', tools.replay_workflow, ({ ruleId }) =>
+    respond<'replay_workflow'>(() => replayRun(context, ruleId)),
+  );
+
+  server.registerTool('minimize_failure', tools.minimize_failure, ({ ruleId }) =>
+    respond<'minimize_failure'>(() => minimizeRun(context, ruleId)),
   );
   return server;
 }

@@ -5,6 +5,7 @@ import { REFUND_WITHIN_PAYMENT } from '../src/engine/invariants.js';
 import { workflowStepSchema, type ExecutionLimits } from '../src/engine/workflow.js';
 import { openToolSession } from '../src/mcp/client.js';
 import { tools } from '../src/mcp/tools.js';
+import { startSandbox } from '../src/mock-api/sandbox.js';
 import { PolicyGuard, type Approval } from '../src/policy/policy-guard.js';
 import {
   createOrder,
@@ -30,7 +31,7 @@ async function useTools(
   const guard = new PolicyGuard(maxRequests);
   if (approval) guard.approve(approval);
   const investigation = new Investigation({ baseUrl, rules: [REFUND_WITHIN_PAYMENT], limits });
-  const client = await openToolSession({ investigation, guard });
+  const client = await openToolSession({ investigation, guard, startSandbox });
   onTestFinished(() => client.close());
   return { client, guard, investigation };
 }
@@ -46,7 +47,7 @@ async function useCountingApi() {
 }
 
 describe('MCP tools', () => {
-  it('lets a client discover exactly three tools and every shop operation', async () => {
+  it('lets a client discover exactly five tools and every shop operation', async () => {
     const { client } = await useTools(await useSandbox(), { approval: null });
 
     const found = await client.listTools();
@@ -54,6 +55,8 @@ describe('MCP tools', () => {
       'list_operations',
       'execute_request',
       'get_workflow_state',
+      'replay_workflow',
+      'minimize_failure',
     ]);
     expect(found[1]?.inputSchema).toMatchObject({ required: ['operationId', 'actor'] });
 
@@ -291,6 +294,7 @@ describe('policy guard', () => {
 
   it.each([Number.NaN, -1, 1.5, Infinity])('does not accept %s as a limit', (limit) => {
     expect(() => new PolicyGuard(limit)).toThrow(RangeError);
+    expect(() => new PolicyGuard(1, limit)).toThrow(RangeError);
   });
 
   it('applies the timeout and response size limits', async () => {

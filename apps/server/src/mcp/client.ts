@@ -18,6 +18,9 @@ export interface ToolClient {
   close(): Promise<void>;
 }
 
+/** A proof can need 30 replays, so the SDK's default of one minute is too short. */
+const CALL_TIMEOUT_MS = 5 * 60_000;
+
 const failure = (code: string, message: string) => ({ ok: false, error: { code, message } }) as const;
 
 function parseToolError(content: readonly { type: string; text?: unknown }[]) {
@@ -42,7 +45,7 @@ export async function connectToolClient(transport: Transport): Promise<ToolClien
     async callTool<Name extends ToolName>(name: Name, args: Record<string, unknown> = {}) {
       // An LLM can invent a name, whatever the TypeScript type says.
       if (!Object.hasOwn(tools, name)) return failure('UNKNOWN_TOOL', 'This tool does not exist.');
-      const result = await client.callTool({ name, arguments: args });
+      const result = await client.callTool({ name, arguments: args }, { timeout: CALL_TIMEOUT_MS });
       if (result.isError) return parseToolError(result.content);
       const output = tools[name].outputSchema.safeParse(result.structuredContent);
       if (!output.success) return failure('INVALID_OUTPUT', 'The tool returned unexpected data.');

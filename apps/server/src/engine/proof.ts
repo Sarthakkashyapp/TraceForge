@@ -10,6 +10,8 @@ import type { ExecutionLimits, WorkflowStepInput } from './workflow.js';
 
 export const REQUIRED_VERIFICATIONS = 3;
 export const DEFAULT_MAX_REPLAYS = 30;
+/** One reproduction, then the final verification. */
+export const MIN_PROOF_REPLAYS = 1 + REQUIRED_VERIFICATIONS;
 
 export interface ProofResult {
   /**
@@ -37,8 +39,8 @@ export async function proveFailure(options: {
   limits?: Partial<ExecutionLimits>;
 }): Promise<ProofResult> {
   const { rule, startSandbox, limits, maxReplays = DEFAULT_MAX_REPLAYS } = options;
-  if (maxReplays < 1 + REQUIRED_VERIFICATIONS) {
-    throw new RangeError(`maxReplays must be at least ${1 + REQUIRED_VERIFICATIONS}.`);
+  if (maxReplays < MIN_PROOF_REPLAYS) {
+    throw new RangeError(`maxReplays must be at least ${MIN_PROOF_REPLAYS}.`);
   }
 
   const originalSteps = structuredClone([...options.steps]);
@@ -46,8 +48,24 @@ export async function proveFailure(options: {
   const verification = { reproduced: 0, conclusive: 0, required: REQUIRED_VERIFICATIONS };
   let minimization: ProofResult['minimization'] = null;
 
+  // Replays are independent only if every sandbox is new. A reused one makes its replay
+  // inconclusive, so it can never count toward the final verification.
+  const usedSandboxes = new Set<string>();
+  const startNewSandbox: StartReplaySandbox = async () => {
+    const sandbox = await startSandbox();
+    if (usedSandboxes.has(sandbox.id)) throw new Error('This sandbox was already used.');
+    usedSandboxes.add(sandbox.id);
+    return sandbox;
+  };
+
   const replay = async (purpose: ReplayPurpose, steps: WorkflowStepInput[]) => {
-    const record = await replayWorkflow({ purpose, steps, rule, startSandbox, limits });
+    const record = await replayWorkflow({
+      purpose,
+      steps,
+      rule,
+      startSandbox: startNewSandbox,
+      limits,
+    });
     replays.push(record);
     return record;
   };

@@ -10,6 +10,13 @@ export type ExecutionErrorCode =
   | 'RESPONSE_TOO_LARGE'
   | 'INVALID_RESPONSE';
 
+/** These errors happen before anything is sent, so the API cannot have changed. */
+export const NOT_SENT: ReadonlySet<ExecutionErrorCode> = new Set([
+  'INVALID_STEP',
+  'UNKNOWN_BINDING',
+  'INVALID_PATH_PARAMETER',
+]);
+
 /**
  * TraceForge could not run a step or trust its result.
  * A normal API rejection such as 409 is an observation, not an ExecutionError.

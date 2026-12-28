@@ -53,6 +53,14 @@ const ruleResultSchema = z.discriminatedUnion('status', [
   }),
 ]);
 
+const proofInputSchema = z.strictObject({ ruleId: z.string() });
+
+/** Steps of the run that a replay leaves out, and why. */
+const excludedStepsSchema = z.array(
+  z.strictObject({ step, reason: z.enum(['not_sent', 'no_usable_response']) }),
+);
+const count = z.number().int().nonnegative();
+
 export const tools = {
   list_operations: {
     description: 'List the API operations that can be tested, with their input and output shapes.',
@@ -111,6 +119,44 @@ export const tools = {
       rules: z.array(ruleResultSchema),
     }),
     annotations: { readOnlyHint: true },
+  },
+  replay_workflow: {
+    description:
+      "Repeat this run's requests once against a new, empty copy of the API and check one rule. " +
+      'Use it to test a suspicion. It does not verify a failure. ' +
+      '"inconclusive" means a technical problem hid the answer.',
+    inputSchema: proofInputSchema,
+    outputSchema: z.strictObject({
+      ruleId: z.string(),
+      outcome: z.enum(['reproduced', 'not_reproduced', 'inconclusive']),
+      violations: z.array(
+        z.strictObject({ limit: z.number(), actual: z.number(), steps: z.array(step) }),
+      ),
+      replayedSteps: z.array(step),
+      excludedSteps: excludedStepsSchema,
+      remainingReplays: count,
+    }),
+    annotations: { readOnlyHint: false },
+  },
+  minimize_failure: {
+    description:
+      'For a rule that is violated in this run: remove unnecessary requests, then repeat the ' +
+      'shortened workflow against three new copies of the API. ' +
+      'Only "verified" means the failure is proved.',
+    inputSchema: proofInputSchema,
+    outputSchema: z.strictObject({
+      ruleId: z.string(),
+      status: z.enum(['verified', 'unstable', 'not_reproduced', 'inconclusive']),
+      /** Null when the failure could not be reproduced, so nothing was minimized. */
+      minimization: z.enum(['one_minimal', 'incomplete']).nullable(),
+      /** The remaining steps, with their numbers from this run. */
+      steps: z.array(workflowStepSchema.extend({ step })),
+      verification: z.strictObject({ reproduced: count, conclusive: count, required: count }),
+      replaysUsed: count,
+      excludedSteps: excludedStepsSchema,
+      remainingReplays: count,
+    }),
+    annotations: { readOnlyHint: false },
   },
 } as const;
 

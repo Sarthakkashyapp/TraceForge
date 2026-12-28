@@ -24,7 +24,7 @@ async function useRun(baseUrl: string, limits?: Partial<ExecutionLimits>) {
   const investigation = new Investigation({ baseUrl, rules: [REFUND_WITHIN_PAYMENT], limits });
   const guard = new PolicyGuard(40);
   guard.approve({ operationIds: operationIdSchema.options, actors: ['userA'] });
-  const client = await openToolSession({ investigation, guard });
+  const client = await openToolSession({ investigation, guard, startSandbox });
   onTestFinished(() => client.close());
 
   return {
