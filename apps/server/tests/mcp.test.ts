@@ -1,8 +1,9 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { operationIdSchema } from '../src/contracts/shop-api.js';
-import { workflowStepSchema } from '../src/engine/workflow.js';
+import { Investigation } from '../src/engine/investigation.js';
+import { REFUND_WITHIN_PAYMENT } from '../src/engine/invariants.js';
+import { workflowStepSchema, type ExecutionLimits } from '../src/engine/workflow.js';
 import { openToolSession } from '../src/mcp/client.js';
-import type { ToolServerOptions } from '../src/mcp/server.js';
 import { tools } from '../src/mcp/tools.js';
 import { PolicyGuard, type Approval } from '../src/policy/policy-guard.js';
 import {
@@ -24,13 +25,14 @@ async function useTools(
     approval = approveAll,
     maxRequests = 40,
     limits,
-  }: { approval?: Approval | null; maxRequests?: number; limits?: ToolServerOptions['limits'] } = {},
+  }: { approval?: Approval | null; maxRequests?: number; limits?: Partial<ExecutionLimits> } = {},
 ) {
   const guard = new PolicyGuard(maxRequests);
   if (approval) guard.approve(approval);
-  const client = await openToolSession({ baseUrl, guard, limits });
+  const investigation = new Investigation({ baseUrl, rules: [REFUND_WITHIN_PAYMENT], limits });
+  const client = await openToolSession({ investigation, guard });
   onTestFinished(() => client.close());
-  return { client, guard };
+  return { client, guard, investigation };
 }
 
 /** An API that counts requests, so a test can prove that nothing was sent. */
@@ -44,11 +46,15 @@ async function useCountingApi() {
 }
 
 describe('MCP tools', () => {
-  it('lets a client discover exactly two tools and every shop operation', async () => {
+  it('lets a client discover exactly three tools and every shop operation', async () => {
     const { client } = await useTools(await useSandbox(), { approval: null });
 
     const found = await client.listTools();
-    expect(found.map((tool) => tool.name)).toEqual(['list_operations', 'execute_request']);
+    expect(found.map((tool) => tool.name)).toEqual([
+      'list_operations',
+      'execute_request',
+      'get_workflow_state',
+    ]);
     expect(found[1]?.inputSchema).toMatchObject({ required: ['operationId', 'actor'] });
 
     // Reading the catalog needs no approval.
@@ -322,7 +328,9 @@ describe('information leakage', () => {
     }
     // The last input is echoed back as an unrecognized key, so it is checked separately.
     expect(seen.pop()).toMatchObject({ error: { code: 'INVALID_INPUT' } });
+    seen.push(await client.callTool('get_workflow_state'));
     const text = JSON.stringify(seen);
+    expect(text).toContain('"status":"violated"');
     expect(text).toContain('REFUND_EXCEEDS_BALANCE');
     expect(text).not.toMatch(/duplicateRefund|bug|seeded|ownerId|sandbox|sbx_|127\.0\.0\.1/i);
     expect(text).not.toContain(`:${new URL(baseUrl).port}`);

@@ -1,3 +1,5 @@
+import type { ExecutionRecord } from './executor.js';
+
 export type ExecutionErrorCode =
   | 'INVALID_STEP'
   | 'UNKNOWN_BINDING'
@@ -14,10 +16,13 @@ export type ExecutionErrorCode =
  */
 export class ExecutionError extends Error {
   readonly code: ExecutionErrorCode;
+  /** Set when a valid response arrived before the step failed. It is still evidence. */
+  readonly record?: ExecutionRecord;
 
-  constructor(code: ExecutionErrorCode, message: string, options?: ErrorOptions) {
+  constructor(code: ExecutionErrorCode, message: string, options?: ErrorOptions & { record?: ExecutionRecord }) {
     super(message, options);
     this.name = 'ExecutionError';
     this.code = code;
+    this.record = options?.record;
   }
 }

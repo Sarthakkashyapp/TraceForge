@@ -1,18 +1,15 @@
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { operationIdSchema, operations, type Operation } from '../contracts/shop-api.js';
 import { toJsonSchema } from '../contracts/openapi.js';
-import type { Bindings } from '../engine/bindings.js';
 import { ExecutionError } from '../engine/execution-error.js';
-import { executeStep } from '../engine/executor.js';
-import { DEFAULT_LIMITS, type ExecutionLimits } from '../engine/workflow.js';
+import type { Investigation } from '../engine/investigation.js';
 import { PolicyError, type PolicyGuard } from '../policy/policy-guard.js';
 import { tools, type ToolError, type ToolName, type ToolOutput } from './tools.js';
 
 export interface ToolServerOptions {
-  /** Address of this run's sandbox. The agent never sees or chooses it. */
-  baseUrl: string;
+  /** This run's evidence and sandbox address. The backend keeps it; the agent never holds it. */
+  investigation: Investigation;
   guard: PolicyGuard;
-  limits?: Partial<Omit<ExecutionLimits, 'maxRequests'>>;
 }
 
 function listOperations(): ToolOutput<'list_operations'> {
@@ -30,6 +27,23 @@ function listOperations(): ToolOutput<'list_operations'> {
         responseSchema: toJsonSchema(successSchema, 'output'),
       };
     }),
+  });
+}
+
+function describeState(investigation: Investigation): ToolOutput<'get_workflow_state'> {
+  const { attempts, state } = investigation;
+  return tools.get_workflow_state.outputSchema.parse({
+    requests: attempts.map(({ number, step, record, error }) => ({
+      step: number,
+      operationId: step.operationId,
+      actor: step.actor,
+      status: record?.response.status ?? null,
+      errorCode: error?.code ?? null,
+    })),
+    orders: [...state.orders.values()].map(({ status: _status, ...order }) => order),
+    payments: [...state.payments.values()],
+    refunds: [...state.refunds.values()],
+    rules: investigation.checkRules(),
   });
 }
 
@@ -55,10 +69,8 @@ async function respond<Name extends ToolName>(
 }
 
 /** Creates the MCP server for one run. */
-export function createToolServer({ baseUrl, guard, limits }: ToolServerOptions): McpServer {
+export function createToolServer({ investigation, guard }: ToolServerOptions): McpServer {
   const server = new McpServer({ name: 'traceforge-tools', version: '0.1.0' });
-  const executionLimits = { ...DEFAULT_LIMITS, ...limits };
-  const bindings: Bindings = new Map();
 
   server.registerTool('list_operations', tools.list_operations, () =>
     respond<'list_operations'>(listOperations),
@@ -68,18 +80,17 @@ export function createToolServer({ baseUrl, guard, limits }: ToolServerOptions):
   server.registerTool('execute_request', tools.execute_request, (step) =>
     respond<'execute_request'>(async () => {
       const stepNumber = guard.reserve(step.operationId, step.actor);
-      const record = await executeStep({
-        baseUrl,
-        stepNumber,
-        step,
-        bindings,
-        limits: executionLimits,
-      });
+      const { record, error } = await investigation.run(stepNumber, step);
+      if (error) throw new ExecutionError(error.code, error.message);
       return tools.execute_request.outputSchema.parse({
         ...record,
         remainingRequests: guard.remainingRequests,
       });
     }),
+  );
+
+  server.registerTool('get_workflow_state', tools.get_workflow_state, () =>
+    respond<'get_workflow_state'>(() => describeState(investigation)),
   );
   return server;
 }

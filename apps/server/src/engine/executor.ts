@@ -117,10 +117,7 @@ export async function executeStep(options: {
   }
 
   const responseBody = parseResponse(text, ok, operation);
-  // A rejected request creates nothing, so there is nothing to capture.
-  if (ok) captureBindings(step.capture, responseBody, bindings);
-
-  return {
+  const record: ExecutionRecord = {
     step: stepNumber,
     operationId: step.operationId,
     actor: step.actor,
@@ -128,4 +125,13 @@ export async function executeStep(options: {
     response: { status, ok, body: responseBody },
     durationMs: Math.round(performance.now() - startedAt),
   };
+  // A rejected request creates nothing, so there is nothing to capture.
+  if (!ok) return record;
+  try {
+    captureBindings(step.capture, responseBody, bindings);
+  } catch (error) {
+    if (!(error instanceof ExecutionError)) throw error;
+    throw new ExecutionError(error.code, error.message, { cause: error, record });
+  }
+  return record;
 }
