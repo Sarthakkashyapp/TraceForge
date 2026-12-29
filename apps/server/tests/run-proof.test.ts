@@ -128,6 +128,7 @@ describe('a real failure stays provable however the agent wrote its steps', () =
     expect(result.output).toMatchObject({
       status: 'verified',
       minimization: 'one_minimal',
+      incompleteReason: null,
       verification: { reproduced: 3, conclusive: 3, required: 3 },
     });
     // Original numbers, so the result can be matched with the run's own history.
@@ -337,7 +338,9 @@ describe('evidence that is not good enough', () => {
     });
     await run.execute([createOrder, payOrder, refund(1000), refund(1000)]);
     expect(run.investigation.checkRules()).toMatchObject([{ status: 'unknown' }]);
-    expect(await run.minimize()).toMatchObject({ error: { code: 'NO_VIOLATION' } });
+    expect(await run.minimize()).toMatchObject({
+      error: { code: 'EVIDENCE_INCOMPLETE', message: expect.stringContaining('Step 3') },
+    });
     expect(sandboxes.ids).toEqual([]);
 
     // One more observed refund proves the violation without the lost one.
@@ -391,6 +394,7 @@ describe('replay budget', () => {
       output: {
         status: 'verified',
         minimization: 'incomplete',
+        incompleteReason: 'replay_limit',
         verification: { reproduced: 3 },
         replaysUsed: 4,
         remainingReplays: 0,

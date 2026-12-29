@@ -16,7 +16,7 @@ export interface ProofContext {
 /** The request made no sense for this run. The message is safe to show to the agent. */
 export class ProofRequestError extends Error {
   constructor(
-    readonly code: 'UNKNOWN_RULE' | 'NOTHING_TO_REPLAY' | 'NO_VIOLATION',
+    readonly code: 'UNKNOWN_RULE' | 'NOTHING_TO_REPLAY' | 'NO_VIOLATION' | 'EVIDENCE_INCOMPLETE',
     message: string,
   ) {
     super(message);
@@ -38,6 +38,13 @@ function prepare({ investigation, guard }: ProofContext, ruleId: string) {
 
 function requireViolation(investigation: Investigation, rule: InvariantRule): void {
   const current = investigation.checkRules().find((result) => result.ruleId === rule.id);
+  if (current?.status === 'unknown') {
+    // Not the same as a pass, so the agent must not read it as one.
+    throw new ProofRequestError(
+      'EVIDENCE_INCOMPLETE',
+      `The evidence for this rule is incomplete, so it has neither passed nor failed. ${current.reason}`,
+    );
+  }
   if (current?.status !== 'violated') {
     throw new ProofRequestError(
       'NO_VIOLATION',
@@ -101,6 +108,7 @@ export async function minimizeRun(
     ruleId,
     status: proof.status,
     minimization: minimization?.status ?? null,
+    incompleteReason: minimization?.incompleteReason ?? null,
     steps: (minimization?.steps ?? []).map((step, index) => ({
       step: originalNumber(plan, minimization!.keptSteps[index]!),
       ...step,

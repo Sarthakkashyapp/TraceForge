@@ -14,6 +14,7 @@
     "dev:web": "npm run dev --workspace @traceforge/web",
     "dev:mock": "npm run dev:mock --workspace @traceforge/server --",
     "demo:proof": "npm run demo:proof --workspace @traceforge/server --",
+    "demo:agent": "npm run demo:agent --workspace @traceforge/server --",
     "test": "npm run test --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "build": "npm run build --workspaces --if-present"

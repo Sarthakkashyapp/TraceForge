@@ -142,13 +142,16 @@ export const tools = {
     description:
       'For a rule that is violated in this run: remove unnecessary requests, then repeat the ' +
       'shortened workflow against three new copies of the API. ' +
-      'Only "verified" means the failure is proved.',
+      'Only "verified" means the failure is proved. ' +
+      'If minimization is "incomplete", the failure can be proved but some steps may be unnecessary.',
     inputSchema: proofInputSchema,
     outputSchema: z.strictObject({
       ruleId: z.string(),
       status: z.enum(['verified', 'unstable', 'not_reproduced', 'inconclusive']),
       /** Null when the failure could not be reproduced, so nothing was minimized. */
       minimization: z.enum(['one_minimal', 'incomplete']).nullable(),
+      /** Why some remaining steps may be unnecessary. Null unless minimization is incomplete. */
+      incompleteReason: z.enum(['replay_limit', 'inconclusive_replay']).nullable(),
       /** The remaining steps, with their numbers from this run. */
       steps: z.array(workflowStepSchema.extend({ step })),
       verification: z.strictObject({ reproduced: count, conclusive: count, required: count }),
@@ -165,4 +168,11 @@ export type ToolOutput<Name extends ToolName> = z.output<(typeof tools)[Name]['o
 
 /** The text of a failed tool call. */
 export const toolErrorSchema = z.strictObject({ code: z.string(), message: z.string() });
-export type ToolError = z.infer<typeof toolErrorSchema>;
+
+export interface InvalidField {
+  /** A name from our own schema, or "(other)". Never a name the model invented. */
+  field: string;
+  problem: 'missing' | 'invalid' | 'not_allowed';
+  expected: string;
+}
+export type ToolError = z.infer<typeof toolErrorSchema> & { fields?: InvalidField[] };

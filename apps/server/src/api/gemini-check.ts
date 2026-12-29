@@ -7,6 +7,7 @@ const failures: Record<GeminiErrorCode, { status: number; message: string }> = {
   GEMINI_TIMEOUT: { status: 504, message: 'Gemini did not answer in time.' },
   GEMINI_UNREACHABLE: { status: 502, message: 'Gemini could not be reached.' },
   GEMINI_RATE_LIMITED: { status: 503, message: 'The Gemini limit was reached. Try again later.' },
+  GEMINI_QUOTA_EXHAUSTED: { status: 503, message: 'The daily Gemini quota is used up.' },
   GEMINI_UNAVAILABLE: { status: 503, message: 'Gemini is unavailable. Try again later.' },
   GEMINI_REJECTED: { status: 502, message: 'Gemini refused the request. Check the key and model.' },
   GEMINI_BAD_RESPONSE: { status: 502, message: 'Gemini returned an unexpected response.' },

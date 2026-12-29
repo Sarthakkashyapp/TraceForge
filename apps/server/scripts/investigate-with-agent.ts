@@ -1,0 +1,66 @@
+/**
+ * Lets the Gemini agent investigate a new local shop. This makes real Gemini calls.
+ * Use --bug-off for a shop without the planted bug.
+ */
+import { parseArgs } from 'node:util';
+import type { AgentEvent } from '../src/agent/agent.js';
+import { investigateSandbox } from '../src/agent/investigate-sandbox.js';
+import { loadConfig } from '../src/config.js';
+import { operationIdSchema } from '../src/contracts/shop-api.js';
+import { REFUND_WITHIN_PAYMENT } from '../src/engine/invariants.js';
+import { createGeminiModel } from '../src/llm/gemini.js';
+import type { RateLimitInfo } from '../src/llm/rate-limit.js';
+import { startSandbox } from '../src/mock-api/sandbox.js';
+
+const { values } = parseArgs({ options: { 'bug-off': { type: 'boolean', default: false } } });
+const { GEMINI_API_KEY: apiKey, GEMINI_MODEL: model } = loadConfig();
+if (!apiKey) {
+  console.error('GEMINI_API_KEY is not set, so the agent cannot run.');
+  process.exit(1);
+}
+
+const describeLimit = ({ limit, providerCode, providerMessage, retryAfterMs }: RateLimitInfo) =>
+  `limit: ${limit}, Google code: ${providerCode}, wait asked: ${retryAfterMs} ms, message: ${providerMessage}`;
+
+function show(event: AgentEvent): void {
+  switch (event.type) {
+    case 'decision':
+      return console.log(`Decision ${event.number} (${event.totalTokens} tokens so far)`);
+    case 'retry':
+      console.log(`  ${event.errorCode}, trying again in ${event.waitMs} ms`);
+      return event.rateLimit ? console.log(`    ${describeLimit(event.rateLimit)}`) : undefined;
+    case 'tool': {
+      const fields = event.invalidFields ? ` (${event.invalidFields.join(', ')})` : '';
+      return console.log(`  ${event.name} ${event.operationId ?? ''} -> ${event.result}${fields}`);
+    }
+    case 'stopped':
+      return console.log(`Stopped: ${event.reason}${event.errorCode ? ` (${event.errorCode})` : ''}`);
+    case 'fallback_proof':
+      return console.log(`Code is proving ${event.ruleId}, because the agent did not`);
+  }
+}
+
+console.log(`Model: ${model}. Planted bug: ${values['bug-off'] ? 'off' : 'on'} (hidden from the agent)`);
+const result = await investigateSandbox({
+  startSandbox: () => startSandbox({ duplicateRefund: !values['bug-off'] }),
+  // Fixed only here, because everything this script can reach is a disposable local shop.
+  approval: { operationIds: operationIdSchema.options, actors: ['userA'] },
+  rules: [REFUND_WITHIN_PAYMENT],
+  askModel: createGeminiModel({ apiKey, model }),
+  onEvent: show,
+});
+
+console.log(`\nVerdict: ${result.verdict}`);
+if (result.rateLimit) console.log(`Gemini ${describeLimit(result.rateLimit)}`);
+for (const rule of result.rules) console.log(`Rule ${rule.ruleId}: ${rule.status}`);
+for (const proof of result.proofs) {
+  const reason = proof.incompleteReason ? `, ${proof.incompleteReason}` : '';
+  const { reproduced, required } = proof.verification;
+  console.log(`Proof: ${proof.status}, ${reproduced}/${required} final replays (${proof.minimization}${reason})`);
+  for (const step of proof.steps) console.log(`  step ${step.step}: ${step.operationId}`);
+  for (const { step, reason: why } of proof.excludedSteps) console.log(`  step ${step} left out: ${why}`);
+}
+if (result.closingText) console.log(`Agent's closing note (not evidence): ${result.closingText}`);
+const { decisions, totalTokens, toolCalls, durationMs } = result.usage;
+console.log(`Used ${decisions} decisions, ${totalTokens} tokens, ${toolCalls} tool calls, ${durationMs} ms`);
+if (result.stopReason === 'model_error' || result.stopReason === 'tool_error') process.exitCode = 1;

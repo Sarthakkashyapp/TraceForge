@@ -5,6 +5,7 @@ import { createApi } from '../src/api/app.js';
 import { geminiCheck } from '../src/api/gemini-check.js';
 import { loadConfig } from '../src/config.js';
 import { GeminiError, generateText } from '../src/llm/gemini.js';
+import { useFakeApi } from './helpers.js';
 
 const TOKEN = 'test-token-that-is-longer-than-32-chars';
 const API_KEY = 'fake-key-for-tests';
@@ -132,13 +133,31 @@ describe('Gemini request', () => {
   it.each([
     [400, 'GEMINI_REJECTED'],
     [404, 'GEMINI_REJECTED'],
-    [429, 'GEMINI_RATE_LIMITED'],
     [503, 'GEMINI_UNAVAILABLE'],
   ])('turns provider status %i into %s without provider text', async (status, code) => {
     respond({ error: { message: 'private provider detail' } }, status);
     const error = await call().catch((e: unknown) => e);
     expect(error).toMatchObject({ code, providerStatus: status, message: code });
     expect(JSON.stringify(error)).not.toContain('private provider detail');
+  });
+
+  it('keeps a cleaned message for a rate limit, but the public check never shows it', async () => {
+    respond({ error: { code: 'quota_exceeded', message: `Daily quota used, key ${API_KEY}` } }, 429);
+    const error = await call().catch((e: unknown) => e);
+    expect(error).toMatchObject({
+      code: 'GEMINI_QUOTA_EXHAUSTED',
+      rateLimit: { limit: 'daily', providerMessage: 'Daily quota used, key [removed]' },
+    });
+
+    const logs = silenceLogs();
+    vi.unstubAllGlobals();
+    const { generate, post } = await useCheck();
+    generate.mockRejectedValueOnce(error);
+    const response = await post();
+    const text = await response.text();
+    expect(response.status).toBe(503);
+    expect(text).toContain('GEMINI_QUOTA_EXHAUSTED');
+    expect(text + logs()).not.toContain('Daily quota used');
   });
 
   it.each([[{}], [{ status: 'completed', steps: [] }], [{ status: 'failed', steps: [] }]])(
@@ -148,6 +167,21 @@ describe('Gemini request', () => {
       await expect(call()).rejects.toMatchObject({ code: 'GEMINI_BAD_RESPONSE' });
     },
   );
+
+  it('does not follow a redirect, so the API key goes nowhere else', async () => {
+    const seen: unknown[] = [];
+    const other = await useFakeApi((req, res) => {
+      seen.push(req.headers['x-goog-api-key']);
+      res.end('{}');
+    });
+    const google = await useFakeApi((_req, res) => {
+      res.writeHead(307, { location: other }).end();
+    });
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (_url: string, init: RequestInit) => realFetch(google, init));
+    await expect(call(5_000)).rejects.toMatchObject({ code: 'GEMINI_UNREACHABLE' });
+    expect(seen).toEqual([]);
+  });
 
   it('gives up after the timeout', async () => {
     vi.stubGlobal('fetch', (_url: string, { signal }: RequestInit) =>

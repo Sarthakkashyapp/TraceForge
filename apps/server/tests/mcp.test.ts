@@ -4,7 +4,8 @@ import { Investigation } from '../src/engine/investigation.js';
 import { REFUND_WITHIN_PAYMENT } from '../src/engine/invariants.js';
 import { workflowStepSchema, type ExecutionLimits } from '../src/engine/workflow.js';
 import { openToolSession } from '../src/mcp/client.js';
-import { tools } from '../src/mcp/tools.js';
+import { explainInvalidInput } from '../src/mcp/input-errors.js';
+import { tools, type ToolName } from '../src/mcp/tools.js';
 import { startSandbox } from '../src/mock-api/sandbox.js';
 import { PolicyGuard, type Approval } from '../src/policy/policy-guard.js';
 import {
@@ -116,6 +117,31 @@ describe('invalid input', () => {
     });
     expect(seen).toEqual([]);
     expect(guard.remainingRequests).toBe(40);
+  });
+
+  it.each<[string, object, object[]]>([
+    ['a missing field', { actor: 'userA' }, [{ field: 'operationId', problem: 'missing' }]],
+    ['a value', { ...listProducts, actor: 'hunter2' }, [{ field: 'actor', problem: 'invalid' }]],
+    ['a nested value', { ...createOrder, body: { hunter2: { a: 'hunter2' } } }, [{ field: 'body' }]],
+    ['a capture name', { ...createOrder, capture: { hunter2: 'response.id' } }, [{ field: 'capture' }]],
+    ['a path value', { ...readOrder, pathParams: { hunter2: 5 } }, [{ field: 'pathParams' }]],
+    ['an unknown field', { ...listProducts, hunter2: 'hunter2' }, [{ field: '(other)', problem: 'not_allowed' }]],
+  ])('explains %s without repeating what was sent', async (_name, args, fields) => {
+    const { baseUrl } = await useCountingApi();
+    const { client } = await useTools(baseUrl);
+    const result = await client.callTool('execute_request', args as Record<string, unknown>);
+    expect(result).toMatchObject({ error: { code: 'INVALID_INPUT', fields } });
+    expect(JSON.stringify(result)).not.toContain('hunter2');
+  });
+
+  it('can explain every input field of every tool', () => {
+    for (const name of Object.keys(tools) as ToolName[]) {
+      const known = Object.keys(tools[name].inputSchema.shape);
+      const wrong = Object.fromEntries(known.map((field) => [field, 5]));
+      const explained = explainInvalidInput(name, wrong);
+      expect(explained.map(({ field }) => field).sort(), name).toEqual(known.sort());
+      for (const { expected } of explained) expect(expected).not.toBe('See the tool description.');
+    }
   });
 
   it('refuses a path value that would change the route', async () => {

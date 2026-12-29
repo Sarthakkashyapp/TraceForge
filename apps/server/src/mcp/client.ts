@@ -1,4 +1,5 @@
 import { Client, InMemoryTransport, type Transport } from '@modelcontextprotocol/client';
+import { explainInvalidInput } from './input-errors.js';
 import { createToolServer, type ToolServerOptions } from './server.js';
 import { toolErrorSchema, tools, type ToolError, type ToolName, type ToolOutput } from './tools.js';
 
@@ -23,13 +24,22 @@ const CALL_TIMEOUT_MS = 5 * 60_000;
 
 const failure = (code: string, message: string) => ({ ok: false, error: { code, message } }) as const;
 
-function parseToolError(content: readonly { type: string; text?: unknown }[]) {
+function parseToolError(
+  name: ToolName,
+  args: Record<string, unknown>,
+  content: readonly { type: string; text?: unknown }[],
+): { ok: false; error: ToolError } {
   const text = content.map((part) => (typeof part.text === 'string' ? part.text : '')).join('');
   try {
-    return { ok: false, error: toolErrorSchema.parse(JSON.parse(text)) } as const;
+    return { ok: false, error: toolErrorSchema.parse(JSON.parse(text)) };
   } catch {
     // Our tools always send JSON errors. Plain text comes from the SDK's own input check.
-    return failure('INVALID_INPUT', text);
+    // It can repeat what the model sent, so we replace it with our own explanation.
+    const message = 'The input is not valid, so nothing was sent. Correct the listed fields.';
+    return {
+      ok: false,
+      error: { code: 'INVALID_INPUT', message, fields: explainInvalidInput(name, args) },
+    };
   }
 }
 
@@ -46,7 +56,7 @@ export async function connectToolClient(transport: Transport): Promise<ToolClien
       // An LLM can invent a name, whatever the TypeScript type says.
       if (!Object.hasOwn(tools, name)) return failure('UNKNOWN_TOOL', 'This tool does not exist.');
       const result = await client.callTool({ name, arguments: args }, { timeout: CALL_TIMEOUT_MS });
-      if (result.isError) return parseToolError(result.content);
+      if (result.isError) return parseToolError(name, args, result.content);
       const output = tools[name].outputSchema.safeParse(result.structuredContent);
       if (!output.success) return failure('INVALID_OUTPUT', 'The tool returned unexpected data.');
       return { ok: true, output: output.data as ToolOutput<Name> };
