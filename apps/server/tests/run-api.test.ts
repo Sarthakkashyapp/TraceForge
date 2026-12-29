@@ -9,9 +9,10 @@ import { createGeminiModel } from '../src/llm/gemini.js';
 import { RequestPacer } from '../src/llm/request-pacer.js';
 import { startSandbox } from '../src/mock-api/sandbox.js';
 import { RunManager, type RunManagerOptions } from '../src/runs/run-manager.js';
-import { GeminiBudget } from '../src/runs/start-limits.js';
+import { BudgetedPacer } from '../src/runs/start-limits.js';
 import { InMemoryRunStore } from '../src/store/in-memory-run-store.js';
 import type { StoredEvent } from '../src/store/run-store.js';
+import { InMemoryUsageLedger } from '../src/store/usage-ledger.js';
 import { planReply } from './approved-run.js';
 import { createToken, TEST_JWT_KEY } from './clerk-tokens.js';
 import { FAKE_KEY, PRIVATE_THOUGHT, useFakeGemini, type FakeReply } from './fake-gemini.js';
@@ -30,7 +31,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-type Options = Partial<Pick<RunManagerOptions, 'limits' | 'startLimits' | 'geminiBudget' | 'log'>> &
+type Options = Partial<Pick<RunManagerOptions, 'limits' | 'startLimits' | 'log'>> &
   Partial<Pick<RunRoutesOptions, 'keepAliveMs' | 'maxOpenStreams' | 'maxStreamMs' | 'behindCloudflare'>> & { withoutKey?: boolean };
 
 /** The real API over HTTP with a fake Gemini. */
@@ -39,15 +40,17 @@ async function useRunApi(replies: FakeReply[] = [], options: Options = {}) {
   const store = new InMemoryRunStore();
   const { keepAliveMs, maxOpenStreams, maxStreamMs, behindCloudflare, withoutKey, ...managerOptions } = options;
   const shops = { started: 0 };
+  const ledger = new InMemoryUsageLedger();
   const manager = withoutKey
     ? null
     : new RunManager({
         store,
-        createModel: () =>
+        ledger,
+        createModel: (caller) =>
           createGeminiModel({
             apiKey: FAKE_KEY,
             model: 'gemini-test',
-            pacer: options.geminiBudget?.createPacer() ?? new RequestPacer(0),
+            pacer: new BudgetedPacer({ ledger, caller, shared: new RequestPacer(0) }),
             retryDelayMs: 1,
           }),
         startShop: (bugs) => {
@@ -102,7 +105,7 @@ async function useRunApi(replies: FakeReply[] = [], options: Options = {}) {
     const { approvalId, fingerprint } = approval;
     return call(`/${id}/approval`, { approvalId, fingerprint, decision });
   };
-  return { url, call, start, waitFor, answer, store, manager, shops, ...gemini };
+  return { url, call, start, waitFor, answer, store, ledger, manager, shops, ...gemini };
 }
 
 /** Reads a stream like a browser, until it ends or has shown enough. */
@@ -487,8 +490,13 @@ describe('public limits', () => {
   it('gives senders who avoided Cloudflare one shared place, whoever they claim to be', async () => {
     const { call } = await useRunApi(plans(3), { behindCloudflare: true });
     vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // A new account every time, so only the address can stop them.
     const direct = (claimed: string) =>
-      call('', body, { 'CF-Connecting-IP': claimed, 'X-Forwarded-For': `${claimed}, 104.22.17.40, 192.0.2.66` });
+      call('', body, {
+        ...signedIn(`account of ${claimed}`),
+        'CF-Connecting-IP': claimed,
+        'X-Forwarded-For': `${claimed}, 104.22.17.40, 192.0.2.66`,
+      });
     const answers = await Promise.all(Array.from({ length: 10 }, (_, i) => direct(`198.51.100.${i}`)));
     expect(answers.filter(({ status }) => status === 202)).toHaveLength(2);
     // They cannot use up the places of a real visitor whose address they claim.
@@ -496,9 +504,8 @@ describe('public limits', () => {
   });
 
   it('starts no run that the Gemini budget might not cover', async () => {
-    const pacer = new RequestPacer(0);
     // One run may need 28 requests, so 56 cover two runs, but not after one request is spent.
-    const { call, requests, waitFor } = await useRunApi(plans(2), { geminiBudget: new GeminiBudget(56, pacer) });
+    const { call, requests, waitFor } = await useRunApi(plans(2), { startLimits: { maxGeminiRequestsPerDay: 56 } });
     const { id } = (await call('', body)).body;
     await waitFor(id, 'waiting_for_approval');
     expect(await call('', body)).toEqual({
@@ -524,10 +531,31 @@ describe('public limits', () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
       return createRun(run);
     });
-    const greedy = await Promise.all(Array.from({ length: 10 }, () => call('', body, from('198.51.100.1'))));
+    const accounts = Array.from({ length: 10 }, (_, i) => signedIn(`account_${i}`));
+    const greedy = await Promise.all(accounts.map((account) => call('', body, from('198.51.100.1', account))));
     expect(greedy.filter(({ status }) => status === 202)).toHaveLength(2);
     expect(greedy.filter(({ status }) => status === 429)).toHaveLength(8);
     expect((await call('', body, from('198.51.100.2'))).status).toBe(202);
+  });
+
+  it('limits each user, whatever address they use', async () => {
+    const { call } = await useRunApi(plans(3), { behindCloudflare: true });
+    const starts = Array.from({ length: 10 }, (_, i) => call('', body, from(`198.51.100.${i}`)));
+    const answers = await Promise.all(starts);
+    expect(answers.filter(({ status }) => status === 202)).toHaveLength(2);
+    expect(answers.find(({ status }) => status === 429)!.body.error.code).toBe('USER_ACTIVE_LIMIT');
+    expect((await call('', body, from('198.51.100.1', signedIn('user_ben')))).status).toBe(202);
+  });
+
+  it('starts nothing if the start cannot be counted', async () => {
+    const { call, ledger, requests, store } = await useRunApi(plans(1));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(ledger, 'reserveStart').mockRejectedValue(new Error('no database at 10.0.0.1'));
+    const answer = await call('', body);
+    expect(answer).toMatchObject({ status: 500, body: { error: { code: 'INTERNAL_ERROR' } } });
+    expect(JSON.stringify(answer)).not.toContain('10.0.0.1');
+    expect(await store.listRuns(10)).toEqual([]);
+    expect(requests).toHaveLength(0);
   });
 
   it('says how long to wait, and nothing about other visitors or the backend', async () => {

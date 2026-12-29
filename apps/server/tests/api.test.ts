@@ -83,6 +83,19 @@ describe('settings', () => {
     expect(loadConfig({ WEB_ORIGIN: 'https://a.example/' }).WEB_ORIGIN).toBe('https://a.example');
   });
 
+  it('needs a database on Render, and never repeats its address in an error', () => {
+    expect(() => loadConfig({ RENDER: 'true' })).toThrow('Must be set on Render');
+    expect(() => loadConfig({ RENDER: 'true', DATABASE_URL: ' ' })).toThrow('Must be set on Render');
+    let message = '';
+    try {
+      loadConfig({ DATABASE_URL: 'https://user:secret-password@db.example' });
+    } catch (error) {
+      message = String(error);
+    }
+    expect(message).toContain('Must start with postgresql://');
+    expect(message).not.toContain('secret-password');
+  });
+
   it.each([{ PORT: 'abc' }, { PORT: '0' }, { WEB_ORIGIN: '*' }, { WEB_ORIGIN: 'javascript:1' }])(
     'refuses %j',
     (env) => {

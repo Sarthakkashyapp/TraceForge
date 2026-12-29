@@ -1,86 +1,34 @@
 import { DEFAULT_AGENT_LIMITS } from '../agent/agent.js';
 import { GeminiError } from '../llm/gemini.js';
 import { geminiPacer, RequestPacer } from '../llm/request-pacer.js';
+import type { StartRefusal, UsageLedger } from '../store/usage-ledger.js';
 
 const HOUR_MS = 3_600_000;
-const DAY_MS = 24 * HOUR_MS;
 
-/** Each run costs Gemini requests from one small quota that all visitors share. */
+/** Every decision needs one request, and a run may repeat three failed ones. */
+export const MAX_GEMINI_REQUESTS_PER_RUN = DEFAULT_AGENT_LIMITS.maxDecisions + 3;
+
+/** Each run costs Gemini requests from one small quota that all users share. */
 export const DEFAULT_START_LIMITS = {
   maxActiveRuns: 3,
+  maxActivePerUser: 2,
+  maxStartsPerHourPerUser: 6,
+  /** A visitor is a network address. This slows down one person with many accounts. */
   maxActivePerVisitor: 2,
-  maxStartsPerHour: 20,
   maxStartsPerHourPerVisitor: 6,
+  maxStartsPerHour: 20,
   maxStartsPerDay: 30,
+  /** A careful guess, because the daily quota of our Gemini project is not known. */
+  maxGeminiRequestsPerDay: 400,
 };
 export type StartLimitOptions = typeof DEFAULT_START_LIMITS;
 
 export type RunLimitCode =
+  | StartRefusal['code']
   | 'TOO_MANY_ACTIVE_RUNS'
-  | 'TOO_MANY_STARTS'
-  | 'DAILY_LIMIT_REACHED'
+  | 'USER_ACTIVE_LIMIT'
   | 'VISITOR_ACTIVE_LIMIT'
   | 'VISITOR_HOURLY_LIMIT';
-
-/** Every decision needs one request, and a run may repeat three failed ones. */
-export const MAX_GEMINI_REQUESTS_PER_RUN = DEFAULT_AGENT_LIMITS.maxDecisions + 3;
-/** A careful guess, because the daily quota of our Gemini project is not known. */
-export const DEFAULT_MAX_GEMINI_REQUESTS_PER_DAY = 400;
-
-/**
- * Counts what costs quota: requests that are really sent to Gemini, including retries and
- * failures. It does not trust the agent's own limits. In any 24 hours at most `maxPerDay`
- * requests are sent.
- */
-export class GeminiBudget {
-  readonly #maxPerDay: number;
-  readonly #pacer: RequestPacer;
-  #sentAt: number[] = [];
-
-  constructor(maxPerDay = DEFAULT_MAX_GEMINI_REQUESTS_PER_DAY, pacer = geminiPacer) {
-    this.#maxPerDay = maxPerDay;
-    this.#pacer = pacer;
-  }
-
-  left(): number {
-    const now = Date.now();
-    this.#sentAt = this.#sentAt.filter((at) => now - at < DAY_MS);
-    return this.#maxPerDay - this.#sentAt.length;
-  }
-
-  /**
-   * The shared pacer with a hard stop. The Gemini client asks it before every single request,
-   * so no request can skip it. Create a new one for each run.
-   */
-  createPacer(maxRequests = MAX_GEMINI_REQUESTS_PER_RUN): RequestPacer {
-    const spend = () => {
-      if (maxRequests <= 0 || this.left() <= 0) {
-        // Never retried, and the run then ends normally with the evidence it has.
-        throw new GeminiError('GEMINI_QUOTA_EXHAUSTED');
-      }
-      maxRequests -= 1;
-      this.#sentAt.push(Date.now());
-    };
-    return new BudgetedPacer(this.#pacer, spend);
-  }
-}
-
-class BudgetedPacer extends RequestPacer {
-  readonly #shared: RequestPacer;
-  readonly #spend: () => void;
-
-  constructor(shared: RequestPacer, spend: () => void) {
-    super(shared.minIntervalMs);
-    this.#shared = shared;
-    this.#spend = spend;
-  }
-
-  /** Spends after the wait, right before the request, so a cancelled wait costs nothing. */
-  override async waitForTurn(signal: AbortSignal): Promise<void> {
-    await this.#shared.waitForTurn(signal);
-    this.#spend();
-  }
-}
 
 export class RunLimitError extends Error {
   constructor(
@@ -93,55 +41,126 @@ export class RunLimitError extends Error {
   }
 }
 
+export interface Starter {
+  ownerId: string;
+  /** From the network address. Kept only in memory, and never saved or logged. */
+  visitor: string;
+}
+
 /**
- * Decides whether one more run may start. Nothing here waits, so parallel requests are counted
- * one after the other and cannot share the last place. The windows slide: a start stops
- * counting exactly one hour or one day later, so there is no reset moment to wait for.
+ * Decides whether one more run may start. Active runs live in this process and end with it, so
+ * they are counted here. The ledger counts everything that must survive a restart.
  */
 export class StartLimits {
   readonly #limits: StartLimitOptions;
-  /** The visitor of every run that is starting or active. */
-  readonly #active: string[] = [];
-  /** Oldest first. Never longer than the daily limit. */
-  #starts: { at: number; visitor: string }[] = [];
+  readonly #ledger: UsageLedger;
+  /** Every run that is starting or active. */
+  readonly #active = new Set<Starter>();
+  /** Oldest first, only the last hour. */
+  #visitorStarts: { at: number; visitor: string }[] = [];
 
-  readonly #budget: GeminiBudget | undefined;
-
-  constructor(limits: Partial<StartLimitOptions> = {}, budget?: GeminiBudget) {
+  constructor(ledger: UsageLedger, limits: Partial<StartLimitOptions> = {}) {
+    this.#ledger = ledger;
     this.#limits = { ...DEFAULT_START_LIMITS, ...limits };
-    this.#budget = budget;
   }
 
   /** Takes a place or throws a RunLimitError. Returns "free the place", for when the run ends. */
-  take(visitor: string): () => void {
+  async take({ ownerId, visitor }: Starter): Promise<() => void> {
     const limits = this.#limits;
     const now = Date.now();
-    this.#starts = this.#starts.filter(({ at }) => now - at < DAY_MS);
-    const mine = ({ visitor: other }: { visitor: string }) => other === visitor;
-
-    const check = (code: RunLimitCode, starts: { at: number }[], max: number, windowMs: number) => {
-      const counted = starts.filter(({ at }) => now - at < windowMs);
-      if (counted.length < max) return;
-      throw new RunLimitError(code, counted[counted.length - max]!.at + windowMs - now);
-    };
-    // The visitor's own limits come first, because those messages help the most.
-    if (this.#active.filter((other) => other === visitor).length >= limits.maxActivePerVisitor) {
+    // Up to the first `await`, nothing else can run, so parallel starts cannot share a place.
+    const active = [...this.#active];
+    if (active.filter((run) => run.ownerId === ownerId).length >= limits.maxActivePerUser) {
+      throw new RunLimitError('USER_ACTIVE_LIMIT');
+    }
+    if (active.filter((run) => run.visitor === visitor).length >= limits.maxActivePerVisitor) {
       throw new RunLimitError('VISITOR_ACTIVE_LIMIT');
     }
-    check('VISITOR_HOURLY_LIMIT', this.#starts.filter(mine), limits.maxStartsPerHourPerVisitor, HOUR_MS);
-    check('DAILY_LIMIT_REACHED', this.#starts, limits.maxStartsPerDay, DAY_MS);
-    check('TOO_MANY_STARTS', this.#starts, limits.maxStartsPerHour, HOUR_MS);
-    if (this.#active.length >= limits.maxActiveRuns) throw new RunLimitError('TOO_MANY_ACTIVE_RUNS');
-    // Enough for this run and all active ones at their longest, so none must stop halfway.
-    const reserved = (this.#active.length + 1) * MAX_GEMINI_REQUESTS_PER_RUN;
-    if (this.#budget && this.#budget.left() < reserved) throw new RunLimitError('DAILY_LIMIT_REACHED');
+    if (active.length >= limits.maxActiveRuns) throw new RunLimitError('TOO_MANY_ACTIVE_RUNS');
 
-    this.#starts.push({ at: now, visitor });
-    this.#active.push(visitor);
-    let taken = true;
-    return () => {
-      if (taken) this.#active.splice(this.#active.indexOf(visitor), 1);
-      taken = false;
+    this.#visitorStarts = this.#visitorStarts.filter(({ at }) => now - at < HOUR_MS);
+    const starts = this.#visitorStarts.filter((start) => start.visitor === visitor);
+    if (starts.length >= limits.maxStartsPerHourPerVisitor) {
+      const next = starts[starts.length - limits.maxStartsPerHourPerVisitor]!;
+      throw new RunLimitError('VISITOR_HOURLY_LIMIT', next.at + HOUR_MS - now);
+    }
+
+    const place = { ownerId, visitor };
+    const start = { at: now, visitor };
+    this.#active.add(place);
+    this.#visitorStarts.push(start);
+    const giveBack = () => {
+      this.#active.delete(place);
+      this.#visitorStarts = this.#visitorStarts.filter((other) => other !== start);
     };
+
+    let refusal: StartRefusal | null;
+    try {
+      refusal = await this.#ledger.reserveStart({
+        ownerId,
+        maxPerUserPerHour: limits.maxStartsPerHourPerUser,
+        maxPerHour: limits.maxStartsPerHour,
+        maxPerDay: limits.maxStartsPerDay,
+        // Enough for this run and all active ones at their longest, so none must stop halfway.
+        geminiRequestsNeeded: this.#active.size * MAX_GEMINI_REQUESTS_PER_RUN,
+        maxGeminiRequestsPerDay: limits.maxGeminiRequestsPerDay,
+      });
+    } catch (error) {
+      giveBack();
+      throw error;
+    }
+    if (refusal) {
+      giveBack();
+      throw new RunLimitError(refusal.code, refusal.retryAfterMs);
+    }
+    return () => void this.#active.delete(place);
+  }
+}
+
+export interface BudgetOptions {
+  ledger: UsageLedger;
+  /** The run ID, or the name of another part that asks Gemini. */
+  caller: string;
+  maxRequests?: number;
+  maxPerDay?: number;
+  shared?: RequestPacer;
+}
+
+/**
+ * The shared pacer with a hard stop. The Gemini client asks its pacer before every single
+ * request, including retries, so no request can skip the budget. It does not trust the agent's
+ * own limits.
+ */
+export class BudgetedPacer extends RequestPacer {
+  readonly #options: Required<BudgetOptions>;
+
+  constructor({
+    ledger,
+    caller,
+    maxRequests = MAX_GEMINI_REQUESTS_PER_RUN,
+    maxPerDay = DEFAULT_START_LIMITS.maxGeminiRequestsPerDay,
+    shared = geminiPacer,
+  }: BudgetOptions) {
+    super(shared.minIntervalMs);
+    this.#options = { ledger, caller, maxRequests, maxPerDay, shared };
+  }
+
+  /**
+   * Reserves first and waits then. The other way round, a slow database would shorten the time
+   * between two requests. A wait that is cancelled has used up its reservation, which is safe.
+   */
+  override async waitForTurn(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    const { ledger, caller, maxRequests: maxPerCaller, maxPerDay, shared } = this.#options;
+    const reserved = await ledger
+      .reserveGeminiRequest({ caller, maxPerCaller, maxPerDay })
+      .catch((error: unknown) => {
+        // Without a reservation nothing is sent. The run reports only that Gemini was not reached.
+        console.error('Reserving a Gemini request failed:', error);
+        throw error;
+      });
+    // Never retried, and the run then ends normally with the evidence it has.
+    if (!reserved) throw new GeminiError('GEMINI_QUOTA_EXHAUSTED');
+    await shared.waitForTurn(signal);
   }
 }

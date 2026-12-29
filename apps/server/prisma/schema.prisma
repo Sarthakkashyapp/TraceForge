@@ -1,0 +1,130 @@
+// The tables behind RunStore and UsageLedger. Only src/store may use them.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// A Clerk user. Name and email stay at Clerk.
+model User {
+  /// Clerk's user ID.
+  id          String      @id
+  firstSeenAt DateTime    @default(now()) @map("first_seen_at") @db.Timestamptz(3)
+  runs        Run[]
+  starts      RunStart[]
+
+  @@map("users")
+}
+
+enum RunStatus {
+  planning
+  waiting_for_approval
+  running
+  completed
+  cancelled
+  failed
+
+  @@map("run_status")
+}
+
+/// JSON columns use "json", not "jsonb": evidence must be kept exactly as it was, and jsonb
+/// refuses some text that an API may send.
+model Run {
+  id              String       @id
+  /// Runs can start in the same millisecond, so the time alone does not order them.
+  sequence        BigInt       @unique @default(autoincrement())
+  ownerId         String       @map("owner_id")
+  owner           User         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  bugs            Json         @db.Json
+  status          RunStatus    @default(planning)
+  createdAt       DateTime     @map("created_at") @db.Timestamptz(3)
+  finishedAt      DateTime?    @map("finished_at") @db.Timestamptz(3)
+  errorCode       String?      @map("error_code")
+  outcome         String?
+  /// Events must arrive in order. Checked and raised in one step.
+  lastEventNumber Int          @default(0) @map("last_event_number")
+  events          RunEvent[]
+  approval        Approval?
+  report          RunReport?
+  evidence        RunEvidence?
+
+  @@index([ownerId, sequence(sort: Desc)])
+  @@index([finishedAt])
+  @@map("runs")
+}
+
+model RunEvent {
+  runId  String   @map("run_id")
+  run    Run      @relation(fields: [runId], references: [id], onDelete: Cascade)
+  number Int
+  at     DateTime @db.Timestamptz(3)
+  event  Json     @db.Json
+
+  @@id([runId, number])
+  @@map("run_events")
+}
+
+enum ApprovalStatus {
+  pending
+  approved
+  rejected
+  expired
+  cancelled
+
+  @@map("approval_status")
+}
+
+/// The plan as it was shown, and the user's decision. History only: the approval gate in the
+/// backend decides, and nothing reads this table to allow anything.
+model Approval {
+  runId  String         @id @map("run_id")
+  run    Run            @relation(fields: [runId], references: [id], onDelete: Cascade)
+  status ApprovalStatus
+  record Json           @db.Json
+
+  @@map("approvals")
+}
+
+model RunReport {
+  runId  String @id @map("run_id")
+  run    Run    @relation(fields: [runId], references: [id], onDelete: Cascade)
+  report Json   @db.Json
+
+  @@map("run_reports")
+}
+
+/// Can quote internal errors, so it is kept apart from what users see.
+model RunEvidence {
+  runId    String @id @map("run_id")
+  run      Run    @relation(fields: [runId], references: [id], onDelete: Cascade)
+  evidence Json   @db.Json
+
+  @@map("run_evidence")
+}
+
+/// One row per started run, for the hourly and daily limits.
+model RunStart {
+  id        BigInt   @id @default(autoincrement())
+  ownerId   String   @map("owner_id")
+  owner     User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  startedAt DateTime @map("started_at") @db.Timestamptz(3)
+
+  @@index([startedAt])
+  @@map("run_starts")
+}
+
+/// One row per request to Gemini, written before it is sent.
+model GeminiRequest {
+  id         BigInt   @id @default(autoincrement())
+  /// A run ID, or the name of another caller. Not a relation: the count must outlive a run.
+  caller     String
+  reservedAt DateTime @map("reserved_at") @db.Timestamptz(3)
+
+  @@index([reservedAt])
+  @@index([caller])
+  @@map("gemini_requests")
+}

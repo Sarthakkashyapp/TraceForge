@@ -15,8 +15,10 @@ const LIMIT_MESSAGES: Record<RunLimitCode, string> = {
   TOO_MANY_ACTIVE_RUNS: 'Other investigations are still running. Try again in a few minutes.',
   TOO_MANY_STARTS: 'This site has reached its hourly limit for new investigations.',
   DAILY_LIMIT_REACHED: 'This site has reached its daily limit for new investigations.',
-  VISITOR_ACTIVE_LIMIT: 'You already have investigations open. Finish or stop one of them first.',
-  VISITOR_HOURLY_LIMIT: 'You have reached your hourly limit for new investigations.',
+  USER_ACTIVE_LIMIT: 'You already have investigations open. Finish or stop one of them first.',
+  USER_HOURLY_LIMIT: 'You have reached your hourly limit for new investigations.',
+  VISITOR_ACTIVE_LIMIT: 'Too many investigations are open from your network. Try again in a few minutes.',
+  VISITOR_HOURLY_LIMIT: 'Your network has reached its hourly limit for new investigations.',
 };
 
 function describeWait(ms: number): string {

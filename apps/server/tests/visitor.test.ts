@@ -66,7 +66,7 @@ describe('who sent a request', () => {
   });
 
   it('trusts Cloudflare only on Render', () => {
-    expect(loadConfig({ RENDER: 'true' }).RENDER).toBe(true);
+    expect(loadConfig({ RENDER: 'true', DATABASE_URL: 'postgresql://x' }).RENDER).toBe(true);
     expect(loadConfig({}).RENDER).toBe(false);
     expect(loadConfig({ RENDER: 'false' }).RENDER).toBe(false);
   });

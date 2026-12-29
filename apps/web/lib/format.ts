@@ -50,6 +50,7 @@ const ERRORS: Record<string, string> = {
   GEMINI_BAD_RESPONSE: 'Gemini sent an answer that could not be used.',
   SANDBOX_FAILED: 'The test shop could not start.',
   STORAGE_FAILED: 'The history could not be saved, so the run was stopped.',
+  RUN_INTERRUPTED: 'The backend restarted, so this investigation could not go on. Start a new one.',
   INTERNAL_ERROR: 'The backend had an unexpected error.',
 };
 

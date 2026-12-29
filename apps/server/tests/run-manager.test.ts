@@ -7,6 +7,7 @@ import { startSandbox } from '../src/mock-api/sandbox.js';
 import type { ApprovalRequest } from '../src/policy/approval-gate.js';
 import { RunManager, type RunManagerOptions } from '../src/runs/run-manager.js';
 import { InMemoryRunStore } from '../src/store/in-memory-run-store.js';
+import { InMemoryUsageLedger } from '../src/store/usage-ledger.js';
 import type { StoredEvent } from '../src/store/run-store.js';
 import { answerTo, planReply, validPlan } from './approved-run.js';
 import { FAKE_KEY, PRIVATE_THOUGHT, useFakeGemini, type FakeReply } from './fake-gemini.js';
@@ -48,6 +49,7 @@ function useManager(replies: FakeReply[], limits: RunManagerOptions['limits'] = 
   const store = new FailingStore();
   const shops = { started: 0, open: 0, statusAtFirst: '' };
   const manager = new RunManager({
+    ledger: new InMemoryUsageLedger(),
     store,
     createModel: () =>
       createGeminiModel({ apiKey: FAKE_KEY, model: 'gemini-test', pacer: new RequestPacer(0), retryDelayMs: 1 }),
@@ -288,6 +290,7 @@ describe('when saving fails', () => {
     quiet();
     const { store } = useManager([]);
     const manager = new RunManager({
+    ledger: new InMemoryUsageLedger(),
       store,
       createModel: () => async () => { throw new Error('secret detail'); },
       startShop: startSandbox,

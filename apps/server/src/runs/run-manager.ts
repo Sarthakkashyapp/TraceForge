@@ -8,18 +8,19 @@ import type { Sandbox } from '../mock-api/sandbox.js';
 import type { SeededBugs } from '../mock-api/shop-state.js';
 import type { ApprovalRequest, DecisionResult } from '../policy/approval-gate.js';
 import type { FinalStatus, FinishedRun, RunEvent, RunStore, StoredEvent } from '../store/run-store.js';
+import type { UsageLedger } from '../store/usage-ledger.js';
 import { summarizeEvents } from './run-metrics.js';
-import { StartLimits, type GeminiBudget, type StartLimitOptions } from './start-limits.js';
+import { StartLimits, type Starter, type StartLimitOptions } from './start-limits.js';
 
 export interface RunManagerOptions {
   store: RunStore;
   /** A model counts its own retries, so every run gets a new one. */
-  createModel: () => AskModel;
+  createModel: (runId: string) => AskModel;
+  /** Counts starts and Gemini requests. `createModel` must pay from the same one. */
+  ledger: UsageLedger;
   startShop: (bugs: SeededBugs) => Promise<Sandbox>;
   limits?: Pick<SandboxInvestigation, 'agentLimits' | 'approvalTtlMs' | 'requestLimits'>;
   startLimits?: Partial<StartLimitOptions>;
-  /** The budget that `createModel` spends from. No run starts that it might not cover. */
-  geminiBudget?: GeminiBudget;
   /** Gets one line of JSON when a run ends: numbers and codes only, no content. */
   log?: (line: string) => void;
 }
@@ -41,16 +42,15 @@ export class RunManager {
 
   constructor(options: RunManagerOptions) {
     this.#options = options;
-    this.#startLimits = new StartLimits(options.startLimits, options.geminiBudget);
+    this.#startLimits = new StartLimits(options.ledger, options.startLimits);
   }
 
   /**
    * Starts a run and returns its ID. Rejects, and starts nothing, over a limit or if it cannot
    * be saved. The visitor is only used for the limits and is never saved or logged.
    */
-  async start(bugs: SeededBugs, { ownerId, visitor }: { ownerId: string; visitor: string }): Promise<string> {
-    // Before the first `await`, so parallel requests cannot share the last place.
-    const freePlace = this.#startLimits.take(visitor);
+  async start(bugs: SeededBugs, { ownerId, visitor }: Starter): Promise<string> {
+    const freePlace = await this.#startLimits.take({ ownerId, visitor });
     try {
       const id = `run_${randomUUID()}`;
       await this.#options.store.createRun({ id, ownerId, bugs, createdAt: new Date().toISOString() });
@@ -105,7 +105,7 @@ export class RunManager {
       runId: id,
       available: { operationIds: operationIdSchema.options, actors: ['userA'] },
       rules: [REFUND_WITHIN_PAYMENT],
-      askModel: createModel(),
+      askModel: createModel(id),
       signal: controller.signal,
       onEvent: save,
       startSandbox: async () => {

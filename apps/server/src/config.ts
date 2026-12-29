@@ -30,6 +30,10 @@ const configSchema = z.object({
     .string()
     .optional()
     .transform((value) => value === 'true'),
+  /** PostgreSQL, through the pooled address. Without it, everything is lost at a restart. */
+  DATABASE_URL: optionalSetting.refine((url) => !url || /^postgres(ql)?:\/\//.test(url), {
+    error: 'Must start with postgresql://',
+  }),
   /** Clerk's public key ("JWKS public key"). Without it, nobody can use the run routes. */
   CLERK_JWT_KEY: optionalSetting.transform((value, context) => {
     if (value === undefined) return undefined;
@@ -48,6 +52,9 @@ const configSchema = z.object({
   GEMINI_CHECK_TOKEN: optionalSetting.refine((token) => !token || token.length >= 32, {
     error: 'Must be at least 32 characters',
   }),
+}).refine(({ RENDER, DATABASE_URL }) => !RENDER || DATABASE_URL, {
+  path: ['DATABASE_URL'],
+  error: 'Must be set on Render, because limits and runs would be lost at every restart',
 });
 export type Config = z.infer<typeof configSchema>;
 
