@@ -4,7 +4,8 @@ import { describeLimits, type DecisionResult } from '../policy/approval-gate.js'
 import type { RunManager } from '../runs/run-manager.js';
 import { summarizeEvents } from '../runs/run-metrics.js';
 import { RunLimitError, type RunLimitCode } from '../runs/start-limits.js';
-import type { RunStore } from '../store/run-store.js';
+import type { RunStore, StoredEvent, StoredRun } from '../store/run-store.js';
+import { currentUser } from './auth.js';
 import { identifyVisitor, UNKNOWN_VISITOR } from './visitor.js';
 
 const startSchema = z.strictObject({ duplicateRefund: z.boolean() });
@@ -34,6 +35,16 @@ const DECISION_MESSAGES: Record<Extract<DecisionResult, { ok: false }>['code'], 
 const fail = (res: Response, status: number, code: string, message: string) =>
   res.status(status).json({ error: { code, message } });
 
+/** What the owner of a run sees. The owner's ID stays in the backend. */
+export function showRun({ ownerId: _ownerId, ...run }: StoredRun, events: readonly StoredEvent[]) {
+  return {
+    ...run,
+    // In words, so the page cannot describe a limit differently from the backend.
+    limitTexts: run.approval ? describeLimits(run.approval.scope) : [],
+    metrics: summarizeEvents(events),
+  };
+}
+
 export interface RunRoutesOptions {
   /** Runs before everything else on every route, so no route can forget it. */
   requireUser: RequestHandler;
@@ -49,8 +60,7 @@ export interface RunRoutesOptions {
 }
 
 /**
- * Starts, answers, cancels and shows runs, for signed-in users only.
- * TODO(step B): any signed-in user who knows a run's random ID can still use it.
+ * Starts, answers, cancels and shows runs. Users reach only the runs that they started.
  */
 export function runRoutes({
   requireUser,
@@ -71,16 +81,24 @@ export function runRoutes({
   router.use(requireUser);
   // Only JSON is read, so a plain form on another website cannot start or approve a run.
   router.use(express.json({ limit: '10kb' }));
-  router.param('id', (_req, res, next, id: string) => {
-    if (RUN_ID.test(id)) return next();
-    fail(res, 404, 'RUN_NOT_FOUND', 'This investigation does not exist.');
+  // Runs before every route with ":id", so none can forget to check the owner. A run of somebody
+  // else gets exactly the answer of a missing run, so nobody can find out that it exists.
+  router.param('id', async (_req, res, next, id: string) => {
+    try {
+      const run = RUN_ID.test(id) ? await store.getRun(id) : null;
+      if (!run || run.ownerId !== currentUser(res)) {
+        return void fail(res, 404, 'RUN_NOT_FOUND', 'This investigation does not exist.');
+      }
+      res.locals.run = run;
+      next();
+    } catch (error) {
+      next(error);
+    }
   });
+  const ownRun = (res: Response) => res.locals.run as StoredRun;
 
-  /** For a run that is not active: is it over, or did it never exist? */
-  const notActive = async (res: Response, id: string) =>
-    (await store.getRun(id))
-      ? fail(res, 409, 'RUN_NOT_ACTIVE', 'This investigation has already ended.')
-      : fail(res, 404, 'RUN_NOT_FOUND', 'This investigation does not exist.');
+  const notActive = (res: Response) =>
+    void fail(res, 409, 'RUN_NOT_ACTIVE', 'This investigation has already ended.');
 
   router.post('/', async (req, res) => {
     const input = startSchema.safeParse(req.body);
@@ -89,7 +107,7 @@ export function runRoutes({
     const visitor = identifyVisitor(req, behindCloudflare);
     if (visitor === UNKNOWN_VISITOR) console.warn('A start request had no usable address, so it shares one limit.');
     try {
-      res.status(202).json({ id: await manager.start(input.data, visitor) });
+      res.status(202).json({ id: await manager.start(input.data, { ownerId: currentUser(res), visitor }) });
     } catch (error) {
       if (!(error instanceof RunLimitError)) throw error;
       const { code, retryAfterMs } = error;
@@ -99,37 +117,29 @@ export function runRoutes({
     }
   });
 
-  router.get('/:id', async (req, res) => {
-    const run = await store.getRun(req.params.id);
-    if (!run) return void fail(res, 404, 'RUN_NOT_FOUND', 'This investigation does not exist.');
-    res.json({
-      ...run,
-      // In words, so the page cannot describe a limit differently from the backend.
-      limitTexts: run.approval ? describeLimits(run.approval.scope) : [],
-      metrics: summarizeEvents(await store.listEvents(run.id)),
-    });
+  router.get('/:id', async (_req, res) => {
+    const run = ownRun(res);
+    res.json(showRun(run, await store.listEvents(run.id)));
   });
 
-  router.get('/:id/report', async (req, res) => {
-    const run = await store.getRun(req.params.id);
-    if (!run) return void fail(res, 404, 'RUN_NOT_FOUND', 'This investigation does not exist.');
-    if (!run.report) return void fail(res, 409, 'REPORT_NOT_READY', 'This investigation has no report.');
-    res.json(run.report);
+  router.get('/:id/report', (_req, res) => {
+    const { report } = ownRun(res);
+    if (!report) return void fail(res, 409, 'REPORT_NOT_READY', 'This investigation has no report.');
+    res.json(report);
   });
 
-  router.post('/:id/approval', async (req, res) => {
-    const { id } = req.params;
+  router.post('/:id/approval', (req, res) => {
+    const { id } = ownRun(res);
     // The address says which run is meant. The approval gate checks everything else.
     const result = manager?.decide(id, { ...req.body, runId: id }) ?? null;
-    if (!result) return void (await notActive(res, id));
+    if (!result) return notActive(res);
     if (result.ok) return void res.json({ status: result.status });
     const { code } = result;
     fail(res, code === 'INVALID_DECISION' ? 400 : 409, code, DECISION_MESSAGES[code]);
   });
 
-  router.post('/:id/cancel', async (req, res) => {
-    const { id } = req.params;
-    if (!manager?.cancel(id)) return void (await notActive(res, id));
+  router.post('/:id/cancel', (_req, res) => {
+    if (!manager?.cancel(ownRun(res).id)) return notActive(res);
     res.status(202).json({ status: 'cancelling' });
   });
 
@@ -138,12 +148,9 @@ export function runRoutes({
    * events after the last one it sent, so a reconnecting browser misses and repeats nothing.
    */
   router.get('/:id/events', async (req, res) => {
-    const { id } = req.params;
+    const { id } = ownRun(res);
     const seen = Number(req.get('last-event-id') ?? 0);
     let last = Number.isSafeInteger(seen) && seen > 0 ? seen : 0;
-    if (!(await store.getRun(id))) {
-      return void fail(res, 404, 'RUN_NOT_FOUND', 'This investigation does not exist.');
-    }
     // 204 tells the browser to stop reconnecting.
     if (!manager?.isActive(id) && (await store.listEvents(id, last)).length === 0) {
       return void res.status(204).end();

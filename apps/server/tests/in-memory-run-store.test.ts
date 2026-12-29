@@ -7,7 +7,7 @@ testRunStore('InMemoryRunStore', async () => new InMemoryRunStore());
 it('removes the oldest finished runs when it is full, but never an active one', async () => {
   const store = new InMemoryRunStore(2);
   const at = new Date().toISOString();
-  const create = (id: string) => store.createRun({ id, bugs: { duplicateRefund: false }, createdAt: at });
+  const create = (id: string) => store.createRun({ id, ownerId: 'user_1', bugs: { duplicateRefund: false }, createdAt: at });
   const finish = (id: string) =>
     store.finishRun(id, {
       status: 'cancelled',

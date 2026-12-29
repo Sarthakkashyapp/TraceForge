@@ -48,12 +48,12 @@ export class RunManager {
    * Starts a run and returns its ID. Rejects, and starts nothing, over a limit or if it cannot
    * be saved. The visitor is only used for the limits and is never saved or logged.
    */
-  async start(bugs: SeededBugs, visitor: string): Promise<string> {
+  async start(bugs: SeededBugs, { ownerId, visitor }: { ownerId: string; visitor: string }): Promise<string> {
     // Before the first `await`, so parallel requests cannot share the last place.
     const freePlace = this.#startLimits.take(visitor);
     try {
       const id = `run_${randomUUID()}`;
-      await this.#options.store.createRun({ id, bugs, createdAt: new Date().toISOString() });
+      await this.#options.store.createRun({ id, ownerId, bugs, createdAt: new Date().toISOString() });
       this.#run(id, bugs, freePlace);
       return id;
     } catch (error) {

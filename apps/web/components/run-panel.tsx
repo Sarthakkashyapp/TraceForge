@@ -27,7 +27,8 @@ export function RunPanel({ id, busy, onAgain, onLeave }: RunPanelProps) {
     return (
       <section className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
         <p role="alert" className="mb-3 text-zinc-100">
-          This investigation is no longer available. The backend may have restarted.
+          This investigation is not available. It may belong to another account, or the backend may have
+          restarted.
         </p>
         <Button onClick={onLeave}>New investigation</Button>
       </section>

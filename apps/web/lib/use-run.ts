@@ -13,7 +13,7 @@ export interface RunView {
   run: Run | null;
   events: TimelineEntry[];
   connection: 'connecting' | 'live' | 'reconnecting' | 'ended';
-  /** The backend does not know this run, for example after a restart. */
+  /** The run belongs to somebody else or is gone. The backend does not say which. */
   missing: boolean;
   /** Why the newest state could not be loaded. The page keeps trying. */
   problem: string | null;

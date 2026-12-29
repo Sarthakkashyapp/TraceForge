@@ -23,6 +23,8 @@ export interface StoredEvent {
 
 export interface NewRun {
   id: string;
+  /** The Clerk user who started the run, from the checked token. Never changes, never shown. */
+  ownerId: string;
   /** Chosen by the user. For the backend and the user only; the agent must never see it. */
   bugs: SeededBugs;
   createdAt: string;

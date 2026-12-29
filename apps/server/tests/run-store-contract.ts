@@ -6,7 +6,12 @@ import type { FinishedRun, NewRun, RunEvent, RunStore, StoredEvent } from '../sr
 import { validPlan } from './approved-run.js';
 
 const at = '2026-12-29T10:00:00.000Z';
-const newRun = (id: string): NewRun => ({ id, bugs: { duplicateRefund: true }, createdAt: at });
+const newRun = (id: string): NewRun => ({
+  id,
+  ownerId: 'user_1',
+  bugs: { duplicateRefund: true },
+  createdAt: at,
+});
 const entry = (number: number, event: RunEvent = { type: 'fallback_proof', ruleId: 'r' }): StoredEvent => ({
   number,
   at,
@@ -87,8 +92,11 @@ export function testRunStore(name: string, open: () => Promise<RunStore>): void 
         ['run_3', null],
         ['run_2', 'bug_verified'],
       ]);
+      // Exactly these fields: the owner is not part of the list.
       expect(runs[1]).toEqual({
-        ...newRun('run_2'),
+        id: 'run_2',
+        bugs: { duplicateRefund: true },
+        createdAt: at,
         status: 'completed',
         finishedAt: at,
         outcome: 'bug_verified',

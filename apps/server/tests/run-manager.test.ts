@@ -12,6 +12,8 @@ import { answerTo, planReply, validPlan } from './approved-run.js';
 import { FAKE_KEY, PRIVATE_THOUGHT, useFakeGemini, type FakeReply } from './fake-gemini.js';
 import { createOrder, payOrder, refund } from './helpers.js';
 
+const starter = { ownerId: 'user_1', visitor: 'visitor' };
+
 const refundTwice: FakeReply = {
   calls: [createOrder, payOrder, refund(400), refund(700)].map((step) => ['execute_request', step]),
 };
@@ -75,7 +77,7 @@ const typesOf = (events: StoredEvent[]) => events.map(({ event }) => event.type)
 describe('a run and its history', () => {
   it('saves the plan, approval, events, evidence and the proved bug', async () => {
     const { manager, store, shops, answer, requests } = useManager([planReply(), refundTwice, minimize]);
-    const id = await manager.start({ duplicateRefund: true }, 'visitor');
+    const id = await manager.start({ duplicateRefund: true }, starter);
     const request = await vi.waitFor(async () => {
       const run = await store.getRun(id);
       expect(run).toMatchObject({ status: 'waiting_for_approval', approval: { status: 'pending' } });
@@ -127,7 +129,7 @@ describe('a run and its history', () => {
 
   it('reports no bug when the bug is off', async () => {
     const { manager, store, answer } = useManager([planReply(), refundTwice, 'Done.']);
-    const id = await manager.start({ duplicateRefund: false }, 'visitor');
+    const id = await manager.start({ duplicateRefund: false }, starter);
     await answer(id, 'approve');
     await manager.finished(id);
     expect(await store.getRun(id)).toMatchObject({
@@ -138,9 +140,9 @@ describe('a run and its history', () => {
 
   it('keeps two runs apart', async () => {
     const { manager, store, waiting } = useManager([planReply(), planReply()]);
-    const first = await manager.start({ duplicateRefund: true }, 'visitor');
+    const first = await manager.start({ duplicateRefund: true }, starter);
     const firstRequest = await waiting(first);
-    const second = await manager.start({ duplicateRefund: false }, 'visitor');
+    const second = await manager.start({ duplicateRefund: false }, starter);
     const secondRequest = await waiting(second);
     expect(manager.decide(second, answerTo(firstRequest))).toMatchObject({ code: 'WRONG_APPROVAL' });
     manager.decide(first, answerTo(firstRequest, 'reject'));
@@ -160,7 +162,7 @@ describe('runs that end without a test', () => {
     const limits = approval === 'expired' ? { approvalTtlMs: 200 } : {};
     const { manager, store, shops, waiting, answer } = useManager([planReply()], limits);
     const addEvent = vi.spyOn(store, 'addEvent');
-    const id = await manager.start({ duplicateRefund: true }, 'visitor');
+    const id = await manager.start({ duplicateRefund: true }, starter);
     await waiting(id);
     if (approval === 'rejected') await answer(id, 'reject');
     if (approval === 'cancelled') expect(manager.cancel(id)).toBe(true);
@@ -185,7 +187,7 @@ describe('runs that end without a test', () => {
       }
       return addEvent(...args);
     });
-    const id = await manager.start({ duplicateRefund: true }, 'visitor');
+    const id = await manager.start({ duplicateRefund: true }, starter);
     expect(await answer(id, 'approve')).toMatchObject({ ok: true });
     await manager.finished(id);
     expect(shops.started).toBe(0);
@@ -198,7 +200,7 @@ describe('runs that end without a test', () => {
 
   it('saves a Gemini failure with its code', async () => {
     const { manager, store } = useManager([400]);
-    const id = await manager.start({ duplicateRefund: true }, 'visitor');
+    const id = await manager.start({ duplicateRefund: true }, starter);
     await manager.finished(id);
     expect(await store.getRun(id)).toMatchObject({
       status: 'failed',
@@ -210,7 +212,7 @@ describe('runs that end without a test', () => {
 
   it('no longer accepts an answer or a cancellation once the run has ended', async () => {
     const { manager, waiting, answer } = useManager([planReply()]);
-    const id = await manager.start({ duplicateRefund: true }, 'visitor');
+    const id = await manager.start({ duplicateRefund: true }, starter);
     const request = await waiting(id);
     await answer(id, 'reject');
     await manager.finished(id);
@@ -226,7 +228,7 @@ describe('when saving fails', () => {
   it('does not start a run that cannot be saved', async () => {
     const { manager, store, requests } = useManager([planReply()]);
     store.failCreate = true;
-    await expect(manager.start({ duplicateRefund: true }, 'visitor')).rejects.toThrow('no database');
+    await expect(manager.start({ duplicateRefund: true }, starter)).rejects.toThrow('no database');
     expect(requests).toHaveLength(0);
   });
 
@@ -234,7 +236,7 @@ describe('when saving fails', () => {
     quiet();
     const { manager, store, shops, answer, requests } = useManager([planReply(), refundTwice]);
     store.failEvent = 'approval_decided';
-    const id = await manager.start({ duplicateRefund: true }, 'visitor');
+    const id = await manager.start({ duplicateRefund: true }, starter);
     await answer(id, 'approve');
     await manager.finished(id);
     expect(shops.started).toBe(0);
@@ -249,7 +251,7 @@ describe('when saving fails', () => {
       await new Promise((resolve) => setTimeout(resolve, 30));
       return addEvent(...args);
     });
-    const id = await manager.start({ duplicateRefund: true }, 'visitor');
+    const id = await manager.start({ duplicateRefund: true }, starter);
     await answer(id, 'approve');
     await manager.finished(id);
     expect(shops).toMatchObject({ started: 1, statusAtFirst: 'running' });
@@ -259,7 +261,7 @@ describe('when saving fails', () => {
     quiet();
     const { manager, store, answer } = useManager([planReply(), refundTwice, 'Done.']);
     store.failEvent = 'tool';
-    const id = await manager.start({ duplicateRefund: false }, 'visitor');
+    const id = await manager.start({ duplicateRefund: false }, starter);
     await answer(id, 'approve');
     await manager.finished(id);
     expect(await store.getRun(id)).toMatchObject({
@@ -275,7 +277,7 @@ describe('when saving fails', () => {
     const errors = quiet();
     const { manager, store, answer } = useManager([planReply()]);
     store.failFinish = true;
-    const id = await manager.start({ duplicateRefund: true }, 'visitor');
+    const id = await manager.start({ duplicateRefund: true }, starter);
     await answer(id, 'reject');
     await manager.finished(id);
     expect(errors).toHaveBeenCalled();
@@ -290,7 +292,7 @@ describe('when saving fails', () => {
       createModel: () => async () => { throw new Error('secret detail'); },
       startShop: startSandbox,
     });
-    const id = await manager.start({ duplicateRefund: true }, 'visitor');
+    const id = await manager.start({ duplicateRefund: true }, starter);
     await manager.finished(id);
     const run = await store.getRun(id);
     expect(run).toMatchObject({ status: 'failed', errorCode: 'INTERNAL_ERROR', report: null });

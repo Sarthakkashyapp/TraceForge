@@ -23,7 +23,7 @@ const refundTwice: FakeReply = {
 };
 const minimize: FakeReply = { calls: [['minimize_failure', { ruleId: REFUND_WITHIN_PAYMENT.id }]] };
 
-const signedIn = () => ({ Authorization: `Bearer ${createToken('user_1', WEB_ORIGIN)}` });
+const signedIn = (userId = 'user_1') => ({ Authorization: `Bearer ${createToken(userId, WEB_ORIGIN)}` });
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -637,6 +637,164 @@ describe('sign-in', () => {
     const second = await readEvents(`${url}/${runId}/events`, { after });
     expect(second.events[0]!.number).toBe(after + 1);
     expect(second.events.at(-1)!.event.type).toBe('run_finished');
+  });
+});
+
+describe('run ownership', () => {
+  const MISSING = 'run_00000000-0000-0000-0000-000000000000';
+  const NOT_FOUND = { error: { code: 'RUN_NOT_FOUND', message: 'This investigation does not exist.' } };
+  const ben = signedIn('user_ben');
+
+  /** Everything that a browser can see of an answer, except the time. */
+  const ask = async (url: string, method: string, path: string, headers: Record<string, string>, body?: unknown) => {
+    const response = await fetch(url + path, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...headers },
+      ...(method === 'POST' && { body: JSON.stringify(body ?? {}) }),
+    });
+    const shown = Object.fromEntries([...response.headers].filter(([name]) => name !== 'date'));
+    return { status: response.status, headers: shown, body: await response.text() };
+  };
+  const routes: [method: string, path: string][] = [
+    ['GET', ''],
+    ['GET', '/report'],
+    ['GET', '/events'],
+    ['POST', '/approval'],
+    ['POST', '/cancel'],
+  ];
+
+  it.each(routes)('hides a waiting run from another user: %s /{id}%s', async (method, path) => {
+    const { url, start, waitFor, manager, store, shops, requests } = await useRunApi([planReply()]);
+    const id = await start();
+    const { approval } = await waitFor(id, 'waiting_for_approval');
+    const actions = [vi.spyOn(manager!, 'decide'), vi.spyOn(manager!, 'cancel'), vi.spyOn(manager!, 'subscribe')];
+    // Ben knows everything that Anna knows, except how to sign in as her.
+    const { approvalId, fingerprint } = approval;
+    const body = { approvalId, fingerprint, decision: 'approve' };
+
+    const other = await ask(url, method, `/${id}${path}`, ben, body);
+    expect(other.status).toBe(404);
+    expect(JSON.parse(other.body)).toEqual(NOT_FOUND);
+    // A run that never existed, and an ID that cannot exist, look exactly the same.
+    expect(await ask(url, method, `/${MISSING}${path}`, ben, body)).toEqual(other);
+    expect(await ask(url, method, `/nonsense${path}`, ben, body)).toEqual(other);
+
+    for (const spy of actions) expect(spy).not.toHaveBeenCalled();
+    expect(await store.getRun(id)).toMatchObject({ status: 'waiting_for_approval', approval: { status: 'pending' } });
+    expect(shops.started).toBe(0);
+    expect(requests).toHaveLength(1);
+  });
+
+  it.each(routes)('hides a finished run with its report and evidence: %s /{id}%s', async (method, path) => {
+    const { url, start, answer, waitFor } = await useRunApi([planReply(), refundTwice, minimize]);
+    const id = await start();
+    await answer(id, 'approve');
+    await waitFor(id, 'completed');
+    const other = await ask(url, method, `/${id}${path}`, ben);
+    expect(other).toEqual(await ask(url, method, `/${MISSING}${path}`, ben));
+    expect(other.status).toBe(404);
+  });
+
+  it('ignores every claim about the user outside the token', async () => {
+    const { url, start, waitFor, store } = await useRunApi([planReply()]);
+    const id = await start();
+    await waitFor(id, 'waiting_for_approval');
+    const claims = { 'X-User-Id': 'user_1', 'X-Owner-Id': 'user_1', Cookie: 'userId=user_1; ownerId=user_1' };
+    const paths = [`/${id}?ownerId=user_1&userId=user_1`, `/${id}/events?ownerId=user_1`, `/${id}/report?sub=user_1`];
+    for (const path of paths) expect((await ask(url, 'GET', path, { ...ben, ...claims })).status).toBe(404);
+    const body = { ownerId: 'user_1', userId: 'user_1' };
+    expect((await ask(url, 'POST', `/${id}/cancel`, { ...ben, ...claims }, body)).status).toBe(404);
+    expect((await store.getRun(id))!.status).toBe('waiting_for_approval');
+  });
+
+  it('takes the owner of a new run only from the token', async () => {
+    const { call, store } = await useRunApi([planReply()]);
+    for (const extra of [{ ownerId: 'user_1' }, { userId: 'user_1' }]) {
+      expect((await call('', { duplicateRefund: true, ...extra }, ben)).status).toBe(400);
+    }
+    const { body } = await call('?ownerId=user_1', { duplicateRefund: true }, { ...ben, 'X-Owner-Id': 'user_1' });
+    expect((await store.getRun(body.id))!.ownerId).toBe('user_ben');
+  });
+
+  it('lets two users work side by side, each only with their own run', async () => {
+    const { url, call, waitFor, manager } = await useRunApi([planReply(), planReply()]);
+    const anna = (await call('', { duplicateRefund: true })).body.id;
+    const bens = (await call('', { duplicateRefund: false }, ben)).body.id;
+    await waitFor(anna, 'waiting_for_approval');
+    await vi.waitFor(async () => {
+      expect(JSON.parse((await ask(url, 'GET', `/${bens}`, ben)).body).status).toBe('waiting_for_approval');
+    });
+    expect((await ask(url, 'GET', `/${bens}`, signedIn())).status).toBe(404);
+    expect((await ask(url, 'GET', `/${anna}`, ben)).status).toBe(404);
+
+    // Ben's answer for his own plan cannot be sent to Anna's run, and stopping his leaves hers alone.
+    const { approval } = JSON.parse((await ask(url, 'GET', `/${bens}`, ben)).body);
+    const body = { approvalId: approval.approvalId, fingerprint: approval.fingerprint, decision: 'approve' };
+    expect((await ask(url, 'POST', `/${anna}/approval`, ben, body)).status).toBe(404);
+    expect((await ask(url, 'POST', `/${bens}/cancel`, ben)).status).toBe(202);
+    await manager!.finished(bens);
+    expect((await call(`/${anna}`)).body.status).toBe('waiting_for_approval');
+  });
+
+  it('gives no live event to another user, not even one that follows', async () => {
+    const { url, start, answer, waitFor } = await useRunApi([planReply(), refundTwice, minimize]);
+    const id = await start();
+    await waitFor(id, 'waiting_for_approval');
+    for (const last of ['0', '1', '999']) {
+      const response = await fetch(`${url}/${id}/events`, { headers: { ...ben, 'Last-Event-ID': last } });
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual(NOT_FOUND);
+    }
+    const own = readEvents(`${url}/${id}/events`);
+    await answer(id, 'approve');
+    expect((await own).events.at(-1)!.event.type).toBe('run_finished');
+  });
+
+  it('still belongs to its owner after signing in again', async () => {
+    const { url, start, waitFor } = await useRunApi([planReply()]);
+    const id = await start();
+    await waitFor(id, 'waiting_for_approval');
+    const token = createToken('user_1', WEB_ORIGIN, { claims: { sid: 'sess_2' } });
+    expect((await ask(url, 'GET', `/${id}`, { Authorization: `Bearer ${token}` })).status).toBe(200);
+  });
+
+  it('never shows or logs the owner', async () => {
+    const lines: string[] = [];
+    const errors = vi.spyOn(console, 'error');
+    const { url, start, answer, waitFor } = await useRunApi([planReply(), refundTwice, minimize], {
+      log: (line) => lines.push(line),
+    });
+    const id = await start();
+    await answer(id, 'approve');
+    await waitFor(id, 'completed');
+    const { text } = await readEvents(`${url}/${id}/events`);
+    const answers = await Promise.all(['', '/report'].map((path) => ask(url, 'GET', `/${id}${path}`, signedIn())));
+    expect(answers.map(({ status }) => status)).toEqual([200, 200]);
+    await vi.waitFor(() => expect(lines).toHaveLength(1));
+    const seen = JSON.stringify([text, answers, lines, errors.mock.calls]);
+    expect(seen).not.toContain('user_1');
+    expect(seen).not.toContain('ownerId');
+  });
+
+  it.each(routes)('refuses, and does not guess, when the owner cannot be read: %s /{id}%s', async (method, path) => {
+    const { url, start, waitFor, store, manager } = await useRunApi([planReply()]);
+    const id = await start();
+    const { approval } = await waitFor(id, 'waiting_for_approval');
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(store, 'getRun').mockRejectedValue(new Error('no database at 10.0.0.1'));
+    const actions = [vi.spyOn(manager!, 'decide'), vi.spyOn(manager!, 'cancel'), vi.spyOn(store, 'listEvents')];
+    const body = { approvalId: approval.approvalId, fingerprint: approval.fingerprint, decision: 'approve' };
+    const answer = await ask(url, method, `/${id}${path}`, ben, body);
+    expect(answer.status).toBe(500);
+    expect(answer.body).not.toContain('10.0.0.1');
+    expect(String(logged.mock.calls[0]![1])).toContain('no database');
+    for (const spy of actions) expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('is checked in one place that every route for a run passes', async () => {
+    const router = runRoutes({ requireUser: (_req, _res, next) => next(), manager: null, store: new InMemoryRunStore() });
+    const paths = router.stack.flatMap(({ route }) => (route ? [route.path] : []));
+    expect(paths.sort()).toEqual(['/', '/:id', '/:id/approval', '/:id/cancel', '/:id/events', '/:id/report']);
   });
 });
 
