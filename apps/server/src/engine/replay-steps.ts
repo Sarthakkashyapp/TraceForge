@@ -31,7 +31,7 @@ function mapText(value: unknown, change: (text: string) => string): unknown {
 }
 
 /** Repeats what the executor saved, including values captured before a capture failed. */
-function repeatCapture(step: WorkflowStep, response: unknown, bindings: Bindings): void {
+export function repeatCapture(step: WorkflowStep, response: unknown, bindings: Bindings): void {
   try {
     captureBindings(step.capture, response, bindings);
   } catch (error) {

@@ -50,9 +50,12 @@ const result = await investigateSandbox({
   onEvent: show,
 });
 
-console.log(`\nVerdict: ${result.verdict}`);
+const { report } = result;
+console.log(`\nOutcome: ${report.outcome}. ${report.summary}`);
 if (result.rateLimit) console.log(`Gemini ${describeLimit(result.rateLimit)}`);
-for (const rule of result.rules) console.log(`Rule ${rule.ruleId}: ${rule.status}`);
+for (const { ruleId, status, reason } of report.rules) {
+  console.log(`Rule ${ruleId}: ${status}${reason ? `. ${reason}` : ''}`);
+}
 for (const proof of result.proofs) {
   const reason = proof.incompleteReason ? `, ${proof.incompleteReason}` : '';
   const { reproduced, required } = proof.verification;
@@ -60,6 +63,13 @@ for (const proof of result.proofs) {
   for (const step of proof.steps) console.log(`  step ${step.step}: ${step.operationId}`);
   for (const { step, reason: why } of proof.excludedSteps) console.log(`  step ${step} left out: ${why}`);
 }
+const { refunds, findings, limitations } = report;
+for (const { step, requestedAmount, remainingBefore, outcome, response, excess } of refunds) {
+  const answer = response?.status ?? 'no answer';
+  console.log(`Refund step ${step}: ${requestedAmount} of ${remainingBefore} left -> ${outcome} (${answer}), excess: ${excess}`);
+}
+for (const { level, text } of findings) console.log(`Finding (${level}): ${text}`);
+for (const limitation of limitations) console.log(`Limitation: ${limitation}`);
 if (result.closingText) console.log(`Agent's closing note (not evidence): ${result.closingText}`);
 const { decisions, totalTokens, toolCalls, durationMs } = result.usage;
 console.log(`Used ${decisions} decisions, ${totalTokens} tokens, ${toolCalls} tool calls, ${durationMs} ms`);

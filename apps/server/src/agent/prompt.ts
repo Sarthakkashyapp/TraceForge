@@ -1,10 +1,5 @@
-import type { InvariantRule } from '../engine/invariants.js';
+import { describeRule, type InvariantRule } from '../engine/invariants.js';
 import type { Approval } from '../policy/policy-guard.js';
-
-const RULE_TEXT: Record<InvariantRule['type'], string> = {
-  sum_not_greater_than:
-    'For every payment, the total of its successful refunds must never exceed the payment amount.',
-};
 
 /**
  * States the goal, the rules and how to work. It must never suggest which requests
@@ -14,7 +9,7 @@ export function writeInstructions(rules: readonly InvariantRule[], approval: App
   return `You test an online shop's API. Your goal is to find out whether valid requests, used together, can break a business rule. Each response can look correct alone while the combined result is wrong.
 
 Business rules:
-${rules.map((rule) => `- ${rule.id}: ${RULE_TEXT[rule.type]}`).join('\n')}
+${rules.map((rule) => `- ${rule.id}: ${describeRule(rule)}`).join('\n')}
 
 You may use only these operations: ${approval.operationIds.join(', ')}.
 You may act only as: ${approval.actors.join(', ')}.

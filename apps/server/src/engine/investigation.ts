@@ -20,7 +20,8 @@ export interface Attempt {
   checks: InvariantResult[];
 }
 
-function outcomeIsUncertain({ step, record, error }: Omit<Attempt, 'checks'>): boolean {
+/** True when the request may have changed the API, but we cannot tell. */
+export function outcomeIsUncertain({ step, record, error }: Omit<Attempt, 'checks'>): boolean {
   if (!operations[step.operationId].changesState) return false;
   if (record) return record.response.status >= 500;
   return error !== null && !NOT_SENT.has(error.code);

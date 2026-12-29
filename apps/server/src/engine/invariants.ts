@@ -20,6 +20,12 @@ export const REFUND_WITHIN_PAYMENT: InvariantRule = {
   limit: 'successfulPayment.amount',
 };
 
+const RULE_TEXT: Record<InvariantRule['type'], string> = {
+  sum_not_greater_than:
+    'For every payment, the total of its successful refunds must never exceed the payment amount.',
+};
+export const describeRule = (rule: InvariantRule): string => RULE_TEXT[rule.type];
+
 export interface RefundViolation {
   paymentId: string;
   limit: number;

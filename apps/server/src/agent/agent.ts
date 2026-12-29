@@ -31,6 +31,7 @@ export const DEFAULT_AGENT_LIMITS: AgentLimits = {
 };
 
 export type StopReason =
+  | 'cancelled'
   | 'proof_verified'
   | 'model_finished'
   | 'decision_limit'
@@ -81,6 +82,8 @@ export interface AgentOptions {
   instructions: string;
   limits?: Partial<AgentLimits>;
   onEvent?: (event: AgentEvent) => void;
+  /** Abort it to cancel the run. The evidence so far is still returned. */
+  signal?: AbortSignal;
 }
 
 const list = <Item>() =>
@@ -134,6 +137,7 @@ function needsProof(ruleId: string, proofs: ProofAttempt[], requests: number): b
   return last.proof.status === 'inconclusive' || last.requests < requests;
 }
 
+/** What the agent's own view supports. The report also checks that each rule was really tested. */
 function decideVerdict(stopReason: StopReason, rules: RuleResult[], proofs: Proof[]) {
   if (proofs.some((proof) => proof.status === 'verified')) return 'bug_verified';
   if (rules.some((rule) => rule.status === 'violated')) return 'violation_not_verified';
@@ -147,7 +151,7 @@ function decideVerdict(stopReason: StopReason, rules: RuleResult[], proofs: Proo
  */
 export async function runAgent(options: AgentOptions): Promise<AgentResult> {
   refuseTracing();
-  const { tools, askModel, instructions, onEvent = () => {} } = options;
+  const { tools, askModel, instructions, signal, onEvent = () => {} } = options;
   const limits = { ...DEFAULT_AGENT_LIMITS, ...options.limits };
   // NaN would make every comparison false and silently remove a limit.
   if (Object.values(limits).some((limit) => !Number.isInteger(limit) || limit < 1)) {
@@ -156,6 +160,8 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
   const declarations = await tools.listTools();
   const startedAt = performance.now();
   const timeUp = AbortSignal.timeout(limits.maxDurationMs);
+  const interrupted = signal ? AbortSignal.any([signal, timeUp]) : timeUp;
+  const interruption = (): StopReason => (signal?.aborted ? 'cancelled' : 'time_limit');
 
   const stop = (stopReason: StopReason, errorCode: string | null = null) => {
     onEvent({ type: 'stopped', reason: stopReason, errorCode });
@@ -163,7 +169,7 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
   };
 
   async function decide(state: typeof AgentState.State): Promise<typeof AgentState.Update> {
-    if (timeUp.aborted) return stop('time_limit');
+    if (interrupted.aborted) return stop(interruption());
     if (state.decisions >= limits.maxDecisions) return stop('decision_limit');
     if (state.totalTokens >= limits.maxTokens) return stop('token_limit');
     if (state.toolCalls >= limits.maxToolCalls) return stop('tool_call_limit');
@@ -175,7 +181,7 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
         instructions,
         conversation,
         tools: declarations,
-        signal: timeUp,
+        signal: interrupted,
         onRetry: ({ error, waitMs }) =>
           onEvent({
             type: 'retry',
@@ -190,7 +196,7 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
       if (reply.calls.length > 0) return { ...update, pendingCalls: reply.calls };
       return { ...update, ...stop('model_finished'), closingText: reply.text.trim() || null };
     } catch (error) {
-      if (timeUp.aborted) return { decisions, ...stop('time_limit') };
+      if (interrupted.aborted) return { decisions, ...stop(interruption()) };
       if (error instanceof GeminiError) {
         const rateLimit = error.rateLimit ?? null;
         return { decisions, rateLimit, ...stop('model_error', error.code) };
@@ -214,7 +220,7 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
         results.push(toolResultStep(call, { ok: false, error: { code: 'SKIPPED', message } }));
         continue;
       }
-      if (timeUp.aborted) return { ...progress(), ...stop('time_limit') };
+      if (interrupted.aborted) return { ...progress(), ...stop(interruption()) };
       if (toolCalls >= limits.maxToolCalls) return { ...progress(), ...stop('tool_call_limit') };
       toolCalls += 1;
       if (call.name === 'execute_request') requests += 1;
@@ -261,6 +267,8 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
       if (evidence.ok) rules = evidence.output.rules;
       else errorCode ??= evidence.error.code;
       for (const { ruleId, status } of rules) {
+        // Nothing new starts after a cancellation, but the evidence above is still read.
+        if (signal?.aborted) break;
         if (status !== 'violated' || !needsProof(ruleId, state.proofs, state.requests)) continue;
         onEvent({ type: 'fallback_proof', ruleId });
         const proof = await tools.callTool('minimize_failure', { ruleId });
@@ -292,7 +300,12 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
   // The conversation is left out on purpose: it holds Gemini's private reasoning.
   const { rules, errorCode, rateLimit, closingText, decisions, totalTokens, toolCalls } = final;
   const proofs = final.proofs.map(({ proof }) => proof);
-  const stopReason = final.stopReason!;
+  let stopReason = final.stopReason!;
+  if (signal?.aborted && stopReason !== 'cancelled' && stopReason !== 'proof_verified') {
+    // Cancelled during the last step, for example while code was proving a violation.
+    stopReason = 'cancelled';
+    onEvent({ type: 'stopped', reason: stopReason, errorCode });
+  }
   return {
     verdict: decideVerdict(stopReason, rules, proofs),
     stopReason,

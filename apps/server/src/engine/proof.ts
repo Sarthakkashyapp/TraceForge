@@ -37,8 +37,10 @@ export async function proveFailure(options: {
   startSandbox: StartReplaySandbox;
   maxReplays?: number;
   limits?: Partial<ExecutionLimits>;
+  /** Stops new replays. What already ran is kept, and too few final replays stay inconclusive. */
+  signal?: AbortSignal;
 }): Promise<ProofResult> {
-  const { rule, startSandbox, limits, maxReplays = DEFAULT_MAX_REPLAYS } = options;
+  const { rule, startSandbox, limits, signal, maxReplays = DEFAULT_MAX_REPLAYS } = options;
   if (maxReplays < MIN_PROOF_REPLAYS) {
     throw new RangeError(`maxReplays must be at least ${MIN_PROOF_REPLAYS}.`);
   }
@@ -65,6 +67,7 @@ export async function proveFailure(options: {
       rule,
       startSandbox: startNewSandbox,
       limits,
+      signal,
     });
     replays.push(record);
     return record;
@@ -82,14 +85,19 @@ export async function proveFailure(options: {
   if (first.outcome !== 'reproduced') return finish(first.outcome);
 
   minimization = await minimizeSteps(originalSteps, async (candidate) => {
+    if (signal?.aborted) return 'cancelled';
     // Always leave enough replays for the final verification.
-    if (replays.length >= maxReplays - REQUIRED_VERIFICATIONS) return null;
+    if (replays.length >= maxReplays - REQUIRED_VERIFICATIONS) return 'replay_limit';
     const { id, outcome } = await replay('minimize', candidate);
     return { replayId: id, outcome };
   });
 
   // Minimization replays do not count here: the final proof always starts from zero.
-  while (verification.conclusive < REQUIRED_VERIFICATIONS && replays.length < maxReplays) {
+  while (
+    verification.conclusive < REQUIRED_VERIFICATIONS &&
+    replays.length < maxReplays &&
+    !signal?.aborted
+  ) {
     const { outcome } = await replay('verify', minimization.steps);
     if (outcome === 'inconclusive') continue;
     verification.conclusive += 1;

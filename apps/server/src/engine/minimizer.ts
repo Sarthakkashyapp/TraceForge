@@ -16,14 +16,14 @@ export interface MinimizationResult<Step> {
    * This does not promise the shortest possible workflow.
    */
   status: 'one_minimal' | 'incomplete';
-  incompleteReason: 'replay_limit' | 'inconclusive_replay' | null;
+  incompleteReason: 'replay_limit' | 'inconclusive_replay' | 'cancelled' | null;
   attempts: MinimizationAttempt[];
 }
 
-/** Tries a shorter workflow. Returns null when no replays are left. */
+/** Tries a shorter workflow, or says why it cannot try any more. */
 export type TestCandidate<Step> = (
   steps: Step[],
-) => Promise<{ replayId: string; outcome: ReplayOutcome } | null>;
+) => Promise<{ replayId: string; outcome: ReplayOutcome } | 'replay_limit' | 'cancelled'>;
 
 /**
  * Removes one step at a time and keeps the removal only if the failure remains.
@@ -46,8 +46,8 @@ export async function minimizeSteps<Step>(
     const candidate = kept.filter((entry) => entry !== removed);
 
     const result = await test(candidate.map((entry) => entry.step));
-    if (result === null) {
-      incompleteReason = 'replay_limit';
+    if (typeof result === 'string') {
+      incompleteReason = result;
       break;
     }
     attempts.push({ removedStep: removed.number, ...result });

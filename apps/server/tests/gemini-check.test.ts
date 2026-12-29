@@ -5,6 +5,7 @@ import { createApi } from '../src/api/app.js';
 import { geminiCheck } from '../src/api/gemini-check.js';
 import { loadConfig } from '../src/config.js';
 import { GeminiError, generateText } from '../src/llm/gemini.js';
+import { RequestPacer } from '../src/llm/request-pacer.js';
 import { useFakeApi } from './helpers.js';
 
 const TOKEN = 'test-token-that-is-longer-than-32-chars';
@@ -98,7 +99,7 @@ describe('protected Gemini check', () => {
 
 describe('Gemini request', () => {
   const call = (timeoutMs = 1000) =>
-    generateText({ apiKey: API_KEY, model: MODEL, prompt: 'hi', timeoutMs });
+    generateText({ apiKey: API_KEY, model: MODEL, prompt: 'hi', timeoutMs, pacer: new RequestPacer(0) });
   const respond = (body: unknown, status = 200) =>
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify(body), { status }));
 

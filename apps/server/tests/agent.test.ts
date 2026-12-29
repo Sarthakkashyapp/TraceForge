@@ -5,6 +5,7 @@ import { writeInstructions } from '../src/agent/prompt.js';
 import { operationIdSchema } from '../src/contracts/shop-api.js';
 import { REFUND_WITHIN_PAYMENT } from '../src/engine/invariants.js';
 import { createGeminiModel } from '../src/llm/gemini.js';
+import { RequestPacer } from '../src/llm/request-pacer.js';
 import type { ToolClient } from '../src/mcp/client.js';
 import { startSandbox, type Sandbox } from '../src/mock-api/sandbox.js';
 import type { Approval } from '../src/policy/policy-guard.js';
@@ -44,7 +45,7 @@ async function investigate(
   const result = await investigateSandbox({
     approval,
     rules,
-    askModel: createGeminiModel({ apiKey: FAKE_KEY, model: 'gemini-test', retryDelayMs: 1, rateLimitDelayMs: 10 }),
+    askModel: createGeminiModel({ apiKey: FAKE_KEY, model: 'gemini-test', pacer: new RequestPacer(0), retryDelayMs: 1, rateLimitDelayMs: 10 }),
     agentLimits: options.limits,
     onEvent: (event) => events.push(event),
     ...options,
@@ -62,6 +63,9 @@ async function investigate(
   });
   expect(gemini.problems).toEqual([]);
   expect(sandboxes.closed).toBe(sandboxes.started);
+  // The report is the only authority, so every caller sees its answer.
+  expect(result.verdict).toBe(result.report.outcome);
+  expect(result.rules).toEqual(result.report.rules);
   return { result, events, sandboxes, ...gemini };
 }
 
@@ -80,6 +84,10 @@ const findBug = [
   execute(refund(1000)),
   call('get_workflow_state'),
 ];
+
+/** In a correct shop, the rule is then tested and "passed", so a careless verdict would be a pass. */
+const tested = [execute(createOrder), execute(payOrder, refund(1000), refund(1000))];
+const correct = { bug: false };
 
 describe('a complete investigation', () => {
   it('proves the bug when Gemini finds it and asks for a proof', async () => {
@@ -133,6 +141,25 @@ describe('a complete investigation', () => {
     expect(events).toContainEqual({ type: 'tool', name: 'minimize_failure', result: 'NO_VIOLATION' });
   });
 
+  const claim = 'I refunded it twice. The second refund was refused, so the rule is tested and passed.';
+  it.each<[string, boolean, object[], string]>([
+    ['no refund, correct shop', false, [], 'No refund request was sent'],
+    ['no refund, buggy shop', true, [], 'No refund request was sent'],
+    ['one partial refund, correct shop', false, [refund(400)], 'more than earlier refunds had left'],
+    ['one partial refund, buggy shop', true, [refund(400)], 'more than earlier refunds had left'],
+    ['refunds within the balance, buggy shop', true, [refund(400), refund(600)], 'more than earlier'],
+    ['one refund above the whole payment, buggy shop', true, [refund(1500)], 'more than earlier'],
+  ])('is inconclusive without a real test of the limit: %s', async (_name, bug, refunds, reason) => {
+    const { result } = await investigate([execute(createOrder, payOrder, ...refunds), claim], { bug });
+    expect(result).toMatchObject({
+      verdict: 'inconclusive',
+      stopReason: 'model_finished',
+      closingText: claim,
+      rules: [{ status: 'not_tested', reason: expect.stringContaining(reason) }],
+      report: { outcome: 'inconclusive', findings: [] },
+    });
+  });
+
   it('proves a violation that Gemini overlooked', async () => {
     const { result, events } = await investigate([...findBug, 'Everything looks correct.']);
     expect(result).toMatchObject({ verdict: 'bug_verified', stopReason: 'model_finished' });
@@ -143,9 +170,10 @@ describe('a complete investigation', () => {
     const empty = await investigate(['Nothing to test.']);
     expect(empty.result).toMatchObject({
       verdict: 'inconclusive',
-      rules: [{ status: 'unknown' }],
+      rules: [{ status: 'not_tested', reason: expect.stringContaining('No successful payment') }],
     });
-    const cut = await investigate([execute(createOrder), execute(payOrder)], {
+    const cut = await investigate([execute(createOrder, payOrder), execute(refund(1000), refund(1000))], {
+      bug: false,
       limits: { maxDecisions: 2 },
     });
     expect(cut.result).toMatchObject({
@@ -192,7 +220,7 @@ describe('a violation whose proof fails', () => {
         return answer;
       },
     } as unknown as ToolClient;
-    const askModel = createGeminiModel({ apiKey: FAKE_KEY, model: 'gemini-test' });
+    const askModel = createGeminiModel({ apiKey: FAKE_KEY, model: 'gemini-test', pacer: new RequestPacer(0) });
     const result = await runAgent({ tools, askModel, instructions: '' });
     expect(gemini.problems).toEqual([]);
     return { result, proofCalls: called.filter((name) => name === 'minimize_failure').length };
@@ -379,8 +407,6 @@ describe('Gemini problems', () => {
     expect(result).toMatchObject({ verdict: 'bug_verified', stopReason: 'model_error' });
   });
 
-  /** After these two, the refund rule reads "passed", so a careless verdict would be a pass. */
-  const paid = [execute(createOrder), execute(payOrder)];
   const usage = { total_tokens: 1 };
   const output = (text: string) => ({ type: 'model_output', content: [{ type: 'text', text }] });
 
@@ -394,7 +420,7 @@ describe('Gemini problems', () => {
     ['no steps field', { status: 'completed', usage }],
     ['a body that is not an object', []],
   ])('never treats a reply with %s as a finished investigation', async (_name, exactBody) => {
-    const { result } = await investigate([...paid, { exactBody }]);
+    const { result } = await investigate([...tested, { exactBody }], correct);
     expect(result).toMatchObject({
       verdict: 'inconclusive',
       stopReason: 'model_error',
@@ -408,8 +434,8 @@ describe('Gemini problems', () => {
     ['does not answer in time', 'HANG', 'GEMINI_TIMEOUT'],
     ['cannot be reached', 'OFFLINE', 'GEMINI_UNREACHABLE'],
   ])('is inconclusive when Gemini %s, but still proves a violation', async (_name, reply, errorCode) => {
-    const model = () => createGeminiModel({ apiKey: FAKE_KEY, model: 'gemini-test', timeoutMs: 200 });
-    const early = await investigate([...paid, reply], { askModel: model() });
+    const model = () => createGeminiModel({ apiKey: FAKE_KEY, model: 'gemini-test', pacer: new RequestPacer(0), timeoutMs: 200 });
+    const early = await investigate([...tested, reply], { ...correct, askModel: model() });
     expect(early.result).toMatchObject({ verdict: 'inconclusive', stopReason: 'model_error', errorCode });
     expect(early.requests).toHaveLength(3);
     expect(JSON.stringify([early.result, early.events])).not.toContain(FAKE_KEY);
@@ -440,7 +466,7 @@ describe('Gemini problems', () => {
     ],
   ])('refuses a reply with %s', async (_name, body) => {
     vi.stubGlobal('fetch', async () => Response.json(body));
-    const askModel = createGeminiModel({ apiKey: FAKE_KEY, model: 'gemini-test' });
+    const askModel = createGeminiModel({ apiKey: FAKE_KEY, model: 'gemini-test', pacer: new RequestPacer(0) });
     const request = { instructions: '', conversation: [], tools: [], signal: AbortSignal.timeout(1_000) };
     await expect(askModel(request)).rejects.toMatchObject({ code: 'GEMINI_BAD_RESPONSE' });
   });
@@ -454,8 +480,6 @@ describe('Gemini limits', () => {
   });
   const perMinute = limited({ code: 'rate_limit_exceeded', message: 'Too many requests per minute.' });
   const daily = limited({ code: 'quota_exceeded', message: 'You have exceeded your daily quota.' });
-  /** After these two, the refund rule reads "passed", so a careless verdict would be a pass. */
-  const paid = [execute(createOrder), execute(payOrder)];
 
   it('waits and continues after a temporary limit, without using a decision', async () => {
     const { result, requests, events } = await investigate([...findBug, perMinute, perMinute, minimize]);
@@ -473,7 +497,10 @@ describe('Gemini limits', () => {
   });
 
   it('gives up after three retries, waiting longer each time, and is inconclusive', async () => {
-    const { result, requests, events } = await investigate([...paid, ...Array(10).fill(perMinute)]);
+    const { result, requests, events } = await investigate(
+      [...tested, ...Array(10).fill(perMinute)],
+      correct,
+    );
     expect(requests).toHaveLength(2 + 4);
     expect(result).toMatchObject({
       verdict: 'inconclusive',
@@ -496,19 +523,22 @@ describe('Gemini limits', () => {
   });
 
   it('shares the three retries between both kinds of temporary error', async () => {
-    const { result, requests } = await investigate([503, perMinute, 503, ...paid, perMinute]);
+    const { result, requests } = await investigate(
+      [503, perMinute, 503, ...tested, perMinute],
+      correct,
+    );
     expect(requests).toHaveLength(6);
     expect(result).toMatchObject({ verdict: 'inconclusive', errorCode: 'GEMINI_RATE_LIMITED' });
   });
 
   it('never retries a used-up daily quota, even if a delay is given', async () => {
     const { result, requests, events } = await investigate([
-      ...paid,
+      ...tested,
       limited(
         { code: 'quota_exceeded', message: 'You have exceeded your daily quota.' },
         { 'retry-after': '1' },
       ),
-    ]);
+    ], correct);
     expect(requests).toHaveLength(3);
     expect(events.some((event) => event.type === 'retry')).toBe(false);
     expect(result).toMatchObject({
@@ -601,7 +631,7 @@ describe('safety', () => {
     const { result } = await investigate([execute(createOrder), 'Done.'], {
       approval: { operationIds: [], actors: [] },
     });
-    expect(result).toMatchObject({ verdict: 'inconclusive', rules: [{ status: 'unknown' }] });
+    expect(result).toMatchObject({ verdict: 'inconclusive', rules: [{ status: 'not_tested' }] });
   });
 
   it('sends no address, key, setting or hint about the bug to Gemini', async () => {

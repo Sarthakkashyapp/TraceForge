@@ -1,7 +1,7 @@
 import type { MockUser, OperationId } from '../contracts/shop-api.js';
 import { DEFAULT_MAX_REPLAYS, MIN_PROOF_REPLAYS } from '../engine/proof.js';
 
-export type PolicyErrorCode = 'APPROVAL_REQUIRED' | 'LIMIT_REACHED';
+export type PolicyErrorCode = 'APPROVAL_REQUIRED' | 'LIMIT_REACHED' | 'RUN_CANCELLED';
 
 /** The backend refused an action. The message is safe to show to the agent. */
 export class PolicyError extends Error {
@@ -21,18 +21,19 @@ export interface Approval {
 }
 
 /**
- * Enforces approval and the request and replay limits for one run.
+ * Enforces approval, cancellation and the request and replay limits for one run.
  *
  * The backend owns this object. The agent only has the MCP client, so it cannot
  * approve its own actions or raise the limit. Nothing is approved at the start.
  */
 export class PolicyGuard {
   readonly #maxRequests: number;
+  readonly #cancelled: AbortSignal | undefined;
   #approval: Approval = { operationIds: [], actors: [] };
   #used = 0;
   #remainingReplays: number;
 
-  constructor(maxRequests: number, maxReplays = DEFAULT_MAX_REPLAYS) {
+  constructor(maxRequests: number, maxReplays = DEFAULT_MAX_REPLAYS, cancelled?: AbortSignal) {
     // NaN would make every comparison false and silently remove the limit.
     for (const limit of [maxRequests, maxReplays]) {
       if (!Number.isInteger(limit) || limit < 0) {
@@ -41,6 +42,7 @@ export class PolicyGuard {
     }
     this.#maxRequests = maxRequests;
     this.#remainingReplays = maxReplays;
+    this.#cancelled = cancelled;
   }
 
   /** Replaces the earlier approval. Requests already used still count. */
@@ -60,7 +62,11 @@ export class PolicyGuard {
     return this.#remainingReplays;
   }
 
+  /** Every request, replay and proof passes this check first. */
   checkApproval(operationId: OperationId, actor: MockUser): void {
+    if (this.#cancelled?.aborted) {
+      throw new PolicyError('RUN_CANCELLED', 'This run was cancelled.');
+    }
     if (!this.#approval.operationIds.includes(operationId)) {
       throw new PolicyError('APPROVAL_REQUIRED', `Operation ${operationId} is not approved.`);
     }

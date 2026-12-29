@@ -33,7 +33,7 @@ describe('minimizer', () => {
   it('reports incomplete when replays run out', async () => {
     let left = 2;
     const result = await minimizeSteps([...'abcd'], async () =>
-      left-- > 0 ? { replayId: 'r', outcome: 'reproduced' } : null,
+      left-- > 0 ? { replayId: 'r', outcome: 'reproduced' } : 'replay_limit',
     );
     expect(result).toMatchObject({
       steps: ['c', 'd'],

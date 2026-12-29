@@ -21,6 +21,7 @@ export interface WorkflowResult {
   outcome:
     | { status: 'completed' }
     | { status: 'limit_reached'; nextStep: number }
+    | { status: 'cancelled'; nextStep: number }
     | { status: 'failed'; step: number; code: ExecutionErrorCode; message: string };
   history: ExecutionRecord[];
   checks: InvariantCheck[];
@@ -35,6 +36,8 @@ export async function runWorkflow(options: {
   steps: readonly WorkflowStepInput[];
   rules: readonly InvariantRule[];
   limits?: Partial<ExecutionLimits>;
+  /** Checked before each step. A request already sent finishes, so its result stays known. */
+  signal?: AbortSignal;
 }): Promise<WorkflowResult> {
   const limits = { ...DEFAULT_LIMITS, ...options.limits };
   const bindings: Bindings = new Map();
@@ -66,6 +69,7 @@ export async function runWorkflow(options: {
 
   for (const [index, step] of steps.entries()) {
     const stepNumber = index + 1;
+    if (options.signal?.aborted) return finish({ status: 'cancelled', nextStep: stepNumber });
     if (index >= limits.maxRequests) {
       return finish({ status: 'limit_reached', nextStep: stepNumber });
     }

@@ -54,6 +54,8 @@ function judge(result: WorkflowResult): { outcome: ReplayOutcome; reason: string
   switch (outcome.status) {
     case 'completed':
       return { outcome: 'not_reproduced', reason: 'All steps ran without a violation.' };
+    case 'cancelled':
+      return { outcome: 'inconclusive', reason: 'The run was cancelled.' };
     case 'limit_reached':
       return { outcome: 'inconclusive', reason: 'The request limit was reached.' };
     case 'failed': {
@@ -75,6 +77,7 @@ export async function replayWorkflow(options: {
   rule: InvariantRule;
   startSandbox: StartReplaySandbox;
   limits?: Partial<ExecutionLimits>;
+  signal?: AbortSignal;
 }): Promise<ReplayRecord> {
   const record: ReplayRecord = {
     id: `rpl_${randomUUID()}`,
@@ -109,6 +112,7 @@ export async function replayWorkflow(options: {
       steps: record.steps,
       rules: [options.rule],
       limits: options.limits,
+      signal: options.signal,
     });
     return {
       ...record,

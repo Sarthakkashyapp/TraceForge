@@ -1,6 +1,7 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import { z } from 'zod';
 import { describeRateLimit, type RateLimitInfo } from './rate-limit.js';
+import { geminiPacer, type RequestPacer } from './request-pacer.js';
 
 const INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 
@@ -60,13 +61,17 @@ async function errorForResponse(response: Response, apiKey: string): Promise<Gem
   return new GeminiError('GEMINI_REJECTED', status);
 }
 
-/** Sends one request and returns the unchecked JSON. Never logs anything. */
+/**
+ * Sends one request and returns the unchecked JSON. Never logs anything.
+ * Every Gemini request goes through here, so none can skip the pacer.
+ */
 async function postInteraction(
   apiKey: string,
   request: Record<string, unknown>,
-  signal: AbortSignal,
+  { pacer, signal, timeoutMs }: { pacer: RequestPacer; signal: AbortSignal; timeoutMs: number },
 ): Promise<unknown> {
   try {
+    await pacer.waitForTurn(signal);
     const response = await fetch(INTERACTIONS_URL, {
       method: 'POST',
       headers: {
@@ -75,8 +80,8 @@ async function postInteraction(
       },
       // Google keeps no copy of the conversation.
       body: JSON.stringify({ ...request, store: false }),
-      // Covers the whole exchange, including reading the response.
-      signal,
+      // Covers the whole exchange, including reading the response, but not the wait for a turn.
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
       // Following a redirect would send the API key header to another address.
       redirect: 'error',
     });
@@ -103,15 +108,23 @@ export interface GeminiRequest {
   apiKey: string;
   model: string;
   prompt: string;
+  /** Covers the wait for a turn too. */
   timeoutMs: number;
+  pacer?: RequestPacer;
 }
 
 /** Makes exactly one request, without retries, and returns the text and token usage. */
-export async function generateText({ apiKey, model, prompt, timeoutMs }: GeminiRequest) {
+export async function generateText({
+  apiKey,
+  model,
+  prompt,
+  timeoutMs,
+  pacer = geminiPacer,
+}: GeminiRequest) {
   const body = await postInteraction(
     apiKey,
     { model, input: prompt, generation_config: { thinking_level: 'low' } },
-    AbortSignal.timeout(timeoutMs),
+    { pacer, signal: AbortSignal.timeout(timeoutMs), timeoutMs },
   );
   const result = interactionSchema.safeParse(body);
   if (!result.success) throw new GeminiError('GEMINI_BAD_RESPONSE');
@@ -147,7 +160,7 @@ export interface ModelRequest {
   instructions: string;
   conversation: readonly OpaqueStep[];
   tools: readonly { name: string; description?: string; inputSchema: object }[];
-  /** Ends the request, or the wait before a retry, when the whole run is out of time. */
+  /** Ends the request, or any wait before it, when the run is cancelled or out of time. */
   signal: AbortSignal;
   onRetry?: (retry: { error: GeminiError; waitMs: number }) => void;
 }
@@ -225,6 +238,8 @@ export interface GeminiModelOptions {
   rateLimitDelayMs?: number;
   /** A longer wait is not worth it: the run stops instead. */
   maxWaitMs?: number;
+  /** Shared by default. A separate one would not respect the limit of the other runs. */
+  pacer?: RequestPacer;
 }
 
 /**
@@ -260,6 +275,7 @@ export function createGeminiModel({
   retryDelayMs = 1_000,
   rateLimitDelayMs = 15_000,
   maxWaitMs = 60_000,
+  pacer = geminiPacer,
 }: GeminiModelOptions): AskModel {
   let retriesLeft = maxRetries;
 
@@ -278,8 +294,7 @@ export function createGeminiModel({
     };
     for (let earlierTries = 0; ; earlierTries += 1) {
       try {
-        const limit = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-        return parseToolTurn(await postInteraction(apiKey, request, limit));
+        return parseToolTurn(await postInteraction(apiKey, request, { pacer, signal, timeoutMs }));
       } catch (error) {
         const delays = { retryDelayMs, rateLimitDelayMs, maxWaitMs };
         const delay = waitBeforeRetry(error, earlierTries, delays);

@@ -11,6 +11,8 @@ export interface ProofContext {
   guard: PolicyGuard;
   /** Creates a new shop with this run's hidden settings, which stay in the backend. */
   startSandbox: StartReplaySandbox;
+  /** Aborted when the user cancels the run. Replays and proofs then stop early. */
+  signal?: AbortSignal;
 }
 
 /** The request made no sense for this run. The message is safe to show to the agent. */
@@ -60,7 +62,7 @@ export async function replayRun(
   context: ProofContext,
   ruleId: string,
 ): Promise<ToolOutput<'replay_workflow'>> {
-  const { investigation, guard, startSandbox } = context;
+  const { investigation, guard, startSandbox, signal } = context;
   const { rule, plan, limits } = prepare(context, ruleId);
   guard.reserveReplay();
   const replay = await replayWorkflow({
@@ -69,6 +71,7 @@ export async function replayRun(
     rule,
     startSandbox,
     limits,
+    signal,
   });
   investigation.replays.push({ plan, replay });
 
@@ -93,12 +96,19 @@ export async function minimizeRun(
   context: ProofContext,
   ruleId: string,
 ): Promise<ToolOutput<'minimize_failure'>> {
-  const { investigation, guard, startSandbox } = context;
+  const { investigation, guard, startSandbox, signal } = context;
   const { rule, plan, limits } = prepare(context, ruleId);
   requireViolation(investigation, rule);
 
   const maxReplays = guard.takeReplaysForProof();
-  const proof = await proveFailure({ steps: plan.steps, rule, startSandbox, maxReplays, limits });
+  const proof = await proveFailure({
+    steps: plan.steps,
+    rule,
+    startSandbox,
+    maxReplays,
+    limits,
+    signal,
+  });
   // Not reached after an unexpected error, so an unclear count is never given back.
   guard.returnReplays(maxReplays - proof.replays.length);
   investigation.proofs.push({ plan, proof });
