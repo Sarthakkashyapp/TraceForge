@@ -12,7 +12,7 @@ import { InMemoryRunStore } from '../src/store/in-memory-run-store.js';
 import type { StoredEvent } from '../src/store/run-store.js';
 import { planReply } from './approved-run.js';
 import { FAKE_KEY, PRIVATE_THOUGHT, useFakeGemini, type FakeReply } from './fake-gemini.js';
-import { createOrder, payOrder, refund } from './helpers.js';
+import { createOrder, listProducts, payOrder, refund } from './helpers.js';
 
 const WEB_ORIGIN = 'https://traceforge.example';
 const refundTwice: FakeReply = {
@@ -147,6 +147,26 @@ describe('a run over HTTP', () => {
     const everything = JSON.stringify([events, run]);
     for (const secret of [FAKE_KEY, PRIVATE_THOUGHT, '127.0.0.1', 'sbx_']) expect(everything).not.toContain(secret);
     expect(JSON.stringify(requests)).not.toContain('duplicateRefund');
+  });
+
+  it('shows the limits in words, and which steps were not needed', async () => {
+    const withExtra: FakeReply = {
+      calls: [listProducts, createOrder, payOrder, refund(400), refund(700)].map((step) => ['execute_request', step]),
+    };
+    const { start, answer, waitFor } = await useRunApi([planReply(), withExtra, minimize]);
+    const id = await start();
+    const waiting = await waitFor(id, 'waiting_for_approval');
+    expect(waiting.limitTexts).toContain('Whole run, testing and all repeats together: at most 300 requests.');
+    await answer(id, 'approve');
+    const { proof } = (await waitFor(id, 'completed')).report.findings[0];
+    expect(proof.removals).toEqual([
+      { step: 1, operationId: 'listProducts', outcome: 'reproduced' },
+      { step: 2, operationId: 'createOrder', outcome: 'not_reproduced' },
+      { step: 3, operationId: 'createPayment', outcome: 'not_reproduced' },
+      { step: 4, operationId: 'createRefund', outcome: 'not_reproduced' },
+      { step: 5, operationId: 'createRefund', outcome: 'not_reproduced' },
+    ]);
+    expect(proof.steps.map(({ step }: { step: number }) => step)).toEqual([2, 3, 4, 5]);
   });
 
   it('reports no bug when the bug is off', async () => {

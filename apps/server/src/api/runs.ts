@@ -1,6 +1,6 @@
 import express, { type Response, type Router } from 'express';
 import { z } from 'zod';
-import type { DecisionResult } from '../policy/approval-gate.js';
+import { describeLimits, type DecisionResult } from '../policy/approval-gate.js';
 import { RunLimitError, type RunManager } from '../runs/run-manager.js';
 import { summarizeEvents } from '../runs/run-metrics.js';
 import type { RunStore } from '../store/run-store.js';
@@ -71,7 +71,12 @@ export function runRoutes({ manager, store, keepAliveMs = 15_000, maxOpenStreams
   router.get('/:id', async (req, res) => {
     const run = await store.getRun(req.params.id);
     if (!run) return void fail(res, 404, 'RUN_NOT_FOUND', 'This investigation does not exist.');
-    res.json({ ...run, metrics: summarizeEvents(await store.listEvents(run.id)) });
+    res.json({
+      ...run,
+      // In words, so the page cannot describe a limit differently from the backend.
+      limitTexts: run.approval ? describeLimits(run.approval.scope) : [],
+      metrics: summarizeEvents(await store.listEvents(run.id)),
+    });
   });
 
   router.get('/:id/report', async (req, res) => {

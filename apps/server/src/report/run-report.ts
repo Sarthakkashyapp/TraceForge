@@ -42,6 +42,8 @@ export interface ReportedProof {
   /** Null when the failure could not be reproduced, so nothing was shortened. */
   minimization: 'one_minimal' | 'incomplete' | null;
   incompleteReason: 'replay_limit' | 'request_limit' | 'inconclusive_replay' | 'cancelled' | null;
+  /** Every attempt to leave out one step, in order. "reproduced" means the step was not needed. */
+  removals: { step: number; operationId: OperationId; outcome: ReplayOutcome }[];
   steps: ReproductionStep[];
   verification: {
     reproduced: number;
@@ -128,6 +130,11 @@ function describeProof({ plan, proof }: SavedProof): ReportedProof {
     status: proof.status,
     minimization: minimization?.status ?? null,
     incompleteReason: minimization?.incompleteReason ?? null,
+    removals: (minimization?.attempts ?? []).map(({ removedStep, outcome }) => ({
+      step: plan.stepNumbers[removedStep - 1]!,
+      operationId: plan.steps[removedStep - 1]!.operationId,
+      outcome,
+    })),
     steps: (minimization?.steps ?? []).map((step, index) => {
       const { method, path } = operations[step.operationId];
       return {

@@ -9,8 +9,8 @@ export default function HomePage() {
           Finds API bugs that appear only when several requests are combined, then proves them with
           a short sequence in which every step is needed.
         </p>
-        <p className="mt-4 border-l-2 border-amber-400 pl-3 text-sm text-amber-200">
-          Early preview. The testing agent is not connected yet.
+        <p className="mt-3 max-w-2xl text-sm text-zinc-400">
+          Gemini suspects a bug. Our own code proves it, by repeating it in three new shops.
         </p>
       </header>
       <BackendPanel />
