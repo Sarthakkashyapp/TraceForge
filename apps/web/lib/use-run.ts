@@ -2,11 +2,12 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { isFinished, type Run, type TimelineEntry } from './run-types';
-import { ApiError, describeError, eventsUrl, fetchRun } from './runs';
+import { ApiError, describeError, fetchRun, followEvents } from './runs';
 
 const RETRY_EVERY_MS = 3_000;
+const CONTINUE_AFTER_MS = 500;
 /** Events after which the saved run has changed. The others only add to the timeline. */
-const CHANGES_RUN = new Set(['approval_requested', 'approval_decided', 'run_finished']);
+const CHANGES_RUN = new Set(['approval_requested', 'approval_decided']);
 
 export interface RunView {
   run: Run | null;
@@ -37,66 +38,62 @@ export function useRun(id: string) {
   }, [id]);
 
   useEffect(() => {
-    let source: EventSource | null = null;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let left = false;
-    /** The stream showed the end, but the final state may still have to be loaded. */
+    const controller = new AbortController();
+    const { signal } = controller;
+    let lastNumber = 0;
+    /** The last event was seen, but the final state may still have to be loaded. */
     let sawEnd = false;
     setView(EMPTY);
 
     const patch = (changes: Partial<RunView>) => {
-      if (!left) setView((current) => ({ ...current, ...changes }));
+      if (!signal.aborted) setView((current) => ({ ...current, ...changes }));
+    };
+    const pause = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
+      });
+    /** Loads the saved state, and keeps trying. Null if the run is missing or the page was left. */
+    const load = async (): Promise<Run | null> => {
+      while (!signal.aborted) {
+        const run = await refresh();
+        if (run === 'missing') return null;
+        if (run) return run;
+        await pause(RETRY_EVERY_MS);
+      }
+      return null;
+    };
+    const onEntry = (entry: TimelineEntry) => {
+      if (signal.aborted || entry.number <= lastNumber) return;
+      lastNumber = entry.number;
+      setView((current) => ({ ...current, events: [...current.events, entry] }));
+      if (entry.event.type === 'run_finished') sawEnd = true;
+      else if (CHANGES_RUN.has(entry.event.type)) void load();
     };
 
-    /** Loads the saved state, and opens the stream again unless everything is known. */
-    const load = async () => {
-      clearTimeout(timer);
-      const run = await refresh();
-      if (left || run === 'missing') return;
-      if (run === null) timer = setTimeout(load, RETRY_EVERY_MS);
-      else if (sawEnd) patch({ connection: 'ended' });
-      else if (!source) open();
-    };
-
-    const open = () => {
-      const stream = new EventSource(eventsUrl(id));
-      source = stream;
-      stream.onopen = () => patch({ connection: 'live' });
-      stream.onmessage = ({ data }) => {
-        const entry = JSON.parse(data) as TimelineEntry;
-        setView((current) => {
-          // A new stream starts from the beginning, so known events are skipped.
-          const last = current.events.at(-1)?.number ?? 0;
-          return entry.number <= last ? current : { ...current, events: [...current.events, entry] };
-        });
-        if (entry.event.type === 'run_finished') {
-          sawEnd = true;
-          stream.close();
+    const follow = async () => {
+      for (;;) {
+        const run = await load();
+        if (!run || signal.aborted) return;
+        if (sawEnd) {
+          if (isFinished(run.status)) return patch({ connection: 'ended' });
+          // The end of the run could not be saved. Ask again, but slowly.
+          sawEnd = false;
+          await pause(RETRY_EVERY_MS);
         }
-        if (CHANGES_RUN.has(entry.event.type)) void load();
-      };
-      stream.onerror = () => {
-        if (left || sawEnd) return;
-        patch({ connection: 'reconnecting' });
-        // The browser reconnects by itself unless the backend refused the stream.
-        if (stream.readyState !== EventSource.CLOSED) return;
-        source = null;
-        timer = setTimeout(async () => {
-          const run = await refresh();
-          if (left || run === 'missing') return;
-          // Finished, and the backend has nothing more to send.
-          if (run && isFinished(run.status)) sawEnd = true;
-          void load();
-        }, RETRY_EVERY_MS);
-      };
+        try {
+          const onOpen = () => patch({ connection: 'live' });
+          sawEnd = (await followEvents(id, lastNumber, { signal, onOpen, onEntry })) || sawEnd;
+          // Long streams end on purpose, so that the next one shows a new token.
+          if (!sawEnd) await pause(CONTINUE_AFTER_MS);
+        } catch {
+          patch({ connection: 'reconnecting' });
+          await pause(RETRY_EVERY_MS);
+        }
+      }
     };
-
-    void load();
-    return () => {
-      left = true;
-      clearTimeout(timer);
-      source?.close();
-    };
+    void follow();
+    return () => controller.abort();
   }, [id, refresh]);
 
   return { ...view, refresh };

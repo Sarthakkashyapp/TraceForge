@@ -1,4 +1,4 @@
-import express, { type Response, type Router } from 'express';
+import express, { type RequestHandler, type Response, type Router } from 'express';
 import { z } from 'zod';
 import { describeLimits, type DecisionResult } from '../policy/approval-gate.js';
 import type { RunManager } from '../runs/run-manager.js';
@@ -35,6 +35,8 @@ const fail = (res: Response, status: number, code: string, message: string) =>
   res.status(status).json({ error: { code, message } });
 
 export interface RunRoutesOptions {
+  /** Runs before everything else on every route, so no route can forget it. */
+  requireUser: RequestHandler;
   /** Null when no Gemini key is set. Saved runs can still be read. */
   manager: RunManager | null;
   store: RunStore;
@@ -42,18 +44,22 @@ export interface RunRoutesOptions {
   behindCloudflare?: boolean;
   keepAliveMs?: number;
   maxOpenStreams?: number;
+  /** A stream ends after this time. The browser continues it, but must show a new token. */
+  maxStreamMs?: number;
 }
 
 /**
- * Starts, answers, cancels and shows runs. There is no login: whoever knows a run's random ID
- * may see and control it, so no route lists the runs.
+ * Starts, answers, cancels and shows runs, for signed-in users only.
+ * TODO(step B): any signed-in user who knows a run's random ID can still use it.
  */
 export function runRoutes({
+  requireUser,
   manager,
   store,
   behindCloudflare = false,
   keepAliveMs = 15_000,
   maxOpenStreams = 50,
+  maxStreamMs = 5 * 60_000,
 }: RunRoutesOptions): Router {
   const router = express.Router();
   let openStreams = 0;
@@ -62,6 +68,7 @@ export function runRoutes({
     res.setHeader('Cache-Control', 'no-store');
     next();
   });
+  router.use(requireUser);
   // Only JSON is read, so a plain form on another website cannot start or approve a run.
   router.use(express.json({ limit: '10kb' }));
   router.param('id', (_req, res, next, id: string) => {
@@ -181,8 +188,10 @@ export function runRoutes({
     const unsubscribe = manager?.subscribe(id, () => void sendNew());
     // Proxies close a silent connection, for example while the user reads the plan.
     const keepAlive = setInterval(() => res.write(': keep-alive\n\n'), keepAliveMs);
+    const endOfStream = setTimeout(() => res.end(), maxStreamMs);
     res.on('close', () => {
       clearInterval(keepAlive);
+      clearTimeout(endOfStream);
       unsubscribe?.();
       openStreams -= 1;
     });

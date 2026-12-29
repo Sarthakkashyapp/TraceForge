@@ -2,6 +2,7 @@ import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createApi } from '../src/api/app.js';
+import { requireUser } from '../src/api/auth.js';
 import { runRoutes, type RunRoutesOptions } from '../src/api/runs.js';
 import { REFUND_WITHIN_PAYMENT } from '../src/engine/invariants.js';
 import { createGeminiModel } from '../src/llm/gemini.js';
@@ -12,6 +13,7 @@ import { GeminiBudget } from '../src/runs/start-limits.js';
 import { InMemoryRunStore } from '../src/store/in-memory-run-store.js';
 import type { StoredEvent } from '../src/store/run-store.js';
 import { planReply } from './approved-run.js';
+import { createToken, TEST_JWT_KEY } from './clerk-tokens.js';
 import { FAKE_KEY, PRIVATE_THOUGHT, useFakeGemini, type FakeReply } from './fake-gemini.js';
 import { createOrder, listProducts, payOrder, refund } from './helpers.js';
 
@@ -21,19 +23,21 @@ const refundTwice: FakeReply = {
 };
 const minimize: FakeReply = { calls: [['minimize_failure', { ruleId: REFUND_WITHIN_PAYMENT.id }]] };
 
+const signedIn = () => ({ Authorization: `Bearer ${createToken('user_1', WEB_ORIGIN)}` });
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
 type Options = Partial<Pick<RunManagerOptions, 'limits' | 'startLimits' | 'geminiBudget' | 'log'>> &
-  Partial<Pick<RunRoutesOptions, 'keepAliveMs' | 'maxOpenStreams' | 'behindCloudflare'>> & { withoutKey?: boolean };
+  Partial<Pick<RunRoutesOptions, 'keepAliveMs' | 'maxOpenStreams' | 'maxStreamMs' | 'behindCloudflare'>> & { withoutKey?: boolean };
 
 /** The real API over HTTP with a fake Gemini. */
 async function useRunApi(replies: FakeReply[] = [], options: Options = {}) {
   const gemini = useFakeGemini(replies);
   const store = new InMemoryRunStore();
-  const { keepAliveMs, maxOpenStreams, behindCloudflare, withoutKey, ...managerOptions } = options;
+  const { keepAliveMs, maxOpenStreams, maxStreamMs, behindCloudflare, withoutKey, ...managerOptions } = options;
   const shops = { started: 0 };
   const manager = withoutKey
     ? null
@@ -52,7 +56,15 @@ async function useRunApi(replies: FakeReply[] = [], options: Options = {}) {
         },
         ...managerOptions,
       });
-  const runs = runRoutes({ manager, store, behindCloudflare, keepAliveMs, maxOpenStreams });
+  const runs = runRoutes({
+    requireUser: requireUser({ jwtKey: TEST_JWT_KEY, webOrigin: WEB_ORIGIN }),
+    manager,
+    store,
+    behindCloudflare,
+    keepAliveMs,
+    maxOpenStreams,
+    maxStreamMs,
+  });
   const server = createApi({ WEB_ORIGIN }, undefined, undefined, runs).listen(0, '127.0.0.1');
   await once(server, 'listening');
   onTestFinished(() => {
@@ -63,9 +75,10 @@ async function useRunApi(replies: FakeReply[] = [], options: Options = {}) {
 
   const call = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
     const response = await fetch(url + path, {
+      headers: signedIn(),
       ...(body !== undefined && {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
+        headers: { ...signedIn(), 'Content-Type': 'application/json', ...headers },
         body: typeof body === 'string' ? body : JSON.stringify(body),
       }),
     });
@@ -97,7 +110,7 @@ async function readEvents(url: string, { after, stopAfter = Infinity }: { after?
   const controller = new AbortController();
   const response = await fetch(url, {
     signal: controller.signal,
-    headers: after === undefined ? {} : { 'Last-Event-ID': String(after) },
+    headers: { ...signedIn(), ...(after !== undefined && { 'Last-Event-ID': String(after) }) },
   });
   const events: StoredEvent[] = [];
   let text = '';
@@ -280,7 +293,7 @@ describe('reconnecting', () => {
     const id = await start();
     await answer(id, 'reject');
     await waitFor(id, 'completed');
-    const response = await fetch(`${url}/${id}/events`, { headers: { 'Last-Event-ID': value } });
+    const response = await fetch(`${url}/${id}/events`, { headers: { ...signedIn(), 'Last-Event-ID': value } });
     expect(await response.text()).toMatch(/^id: 1\n/);
   });
 
@@ -289,7 +302,7 @@ describe('reconnecting', () => {
     const id = await start();
     await waitFor(id, 'waiting_for_approval');
     const stream = readEvents(`${url}/${id}/events`);
-    await vi.waitFor(async () => expect((await fetch(`${url}/${id}/events`)).status).toBe(503));
+    await vi.waitFor(async () => expect((await fetch(`${url}/${id}/events`, { headers: signedIn() })).status).toBe(503));
     await new Promise((resolve) => setTimeout(resolve, 80));
     manager!.cancel(id);
     const { text, events } = await stream;
@@ -319,7 +332,7 @@ describe('invalid and unwelcome requests', () => {
       const { call, requests, url } = await useRunApi();
       const response =
         body === undefined
-          ? await fetch(url, { method: 'POST' }).then(async (r) => ({ status: r.status, body: await r.json() }))
+          ? await fetch(url, { method: 'POST', headers: signedIn() }).then(async (r) => ({ status: r.status, body: await r.json() }))
           : await call('', body);
       expect(response).toMatchObject({ status: 400, body: { error: { code: 'INVALID_BODY' } } });
       expect(requests).toHaveLength(0);
@@ -330,7 +343,7 @@ describe('invalid and unwelcome requests', () => {
     const { url, requests } = await useRunApi();
     for (const type of ['text/plain', 'application/x-www-form-urlencoded']) {
       const body = '{"duplicateRefund":true}';
-      expect((await fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body })).status).toBe(400);
+      expect((await fetch(url, { method: 'POST', headers: { ...signedIn(), 'Content-Type': type }, body })).status).toBe(400);
     }
     expect(requests).toHaveLength(0);
   });
@@ -340,7 +353,7 @@ describe('invalid and unwelcome requests', () => {
     const response = await fetch(url, { method: 'OPTIONS', headers: { Origin: 'https://other.example' } });
     expect(response.status).toBe(204);
     expect(response.headers.get('access-control-allow-origin')).toBe(WEB_ORIGIN);
-    expect(response.headers.get('access-control-allow-headers')).toBe('Content-Type');
+    expect(response.headers.get('access-control-allow-headers')).toBe('Authorization, Content-Type, Last-Event-ID');
   });
 
   it('refuses a body that is too long', async () => {
@@ -388,7 +401,7 @@ describe('invalid and unwelcome requests', () => {
         expect((await call(`/${id}${path}`, body)).status, id + path).toBe(404);
       }
     }
-    expect((await fetch(url)).status).toBe(404);
+    expect((await fetch(url, { headers: signedIn() })).status).toBe(404);
   });
 
   it('says so when no Gemini key is set', async () => {
@@ -554,6 +567,76 @@ describe('public limits', () => {
     expect(lines).toHaveLength(1);
     const kept = [shown, lines, await store.listRuns(10), await store.listEvents(id), await store.getEvidence(id)];
     expect(JSON.stringify(kept)).not.toContain('198.51.100');
+  });
+});
+
+describe('sign-in', () => {
+  const id = 'run_00000000-0000-0000-0000-000000000000';
+  const routes: [method: string, path: string][] = [
+    ['POST', ''],
+    ['GET', `/${id}`],
+    ['GET', `/${id}/report`],
+    ['GET', `/${id}/events`],
+    ['POST', `/${id}/approval`],
+    ['POST', `/${id}/cancel`],
+    ['GET', '/not-a-run'],
+    ['GET', ''],
+  ];
+
+  it.each(routes)('is required for %s %s, before anything is read or started', async (method, path) => {
+    const { url, manager, store, requests } = await useRunApi([planReply()]);
+    const touched = [
+      vi.spyOn(store, 'getRun'),
+      vi.spyOn(store, 'listEvents'),
+      vi.spyOn(store, 'createRun'),
+      vi.spyOn(manager!, 'decide'),
+      vi.spyOn(manager!, 'cancel'),
+    ];
+    const headers = { 'Content-Type': 'application/json' };
+    const body = method === 'POST' ? '{"duplicateRefund":true}' : undefined;
+    const response = await fetch(url + path, { method, headers, body });
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: { code: 'NOT_SIGNED_IN', message: 'Sign in to continue.' } });
+    // Otherwise our own website could not read why it was refused.
+    expect(response.headers.get('access-control-allow-origin')).toBe(WEB_ORIGIN);
+    for (const spy of touched) expect(spy).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(0);
+  });
+
+  it('is not accepted in the address, where logs would keep it', async () => {
+    const { url } = await useRunApi();
+    const token = createToken('user_1', WEB_ORIGIN);
+    for (const name of ['token', 'access_token', '__session']) {
+      expect((await fetch(`${url}/${id}/events?${name}=${token}`)).status).toBe(401);
+    }
+    expect((await fetch(`${url}/${id}`, { headers: { Cookie: `__session=${token}` } })).status).toBe(401);
+  });
+
+  it('does not approve anything: a signed-in run still waits for an explicit answer', async () => {
+    const { call, start, waitFor, shops, requests } = await useRunApi([planReply(), refundTwice]);
+    const runId = await start();
+    await waitFor(runId, 'waiting_for_approval');
+    for (let i = 0; i < 5; i++) await call(`/${runId}`);
+    expect(await call(`/${runId}/approval`, { decision: 'approve' })).toMatchObject({ status: 400 });
+    expect(await call(`/${runId}/approval`, {})).toMatchObject({ status: 400 });
+    expect((await waitFor(runId, 'waiting_for_approval')).approval.status).toBe('pending');
+    expect(shops.started).toBe(0);
+    expect(requests).toHaveLength(1);
+  });
+
+  it('is checked again when a long stream continues, and no event is lost', async () => {
+    const { url, start, answer, waitFor } = await useRunApi([planReply(), refundTwice, minimize], { maxStreamMs: 150 });
+    const runId = await start();
+    await waitFor(runId, 'waiting_for_approval');
+    const first = await readEvents(`${url}/${runId}/events`);
+    expect(first.events.at(-1)!.event.type).toBe('approval_requested');
+    const after = first.events.at(-1)!.number;
+    expect((await fetch(`${url}/${runId}/events`, { headers: { 'Last-Event-ID': String(after) } })).status).toBe(401);
+    await answer(runId, 'approve');
+    await waitFor(runId, 'completed');
+    const second = await readEvents(`${url}/${runId}/events`, { after });
+    expect(second.events[0]!.number).toBe(after + 1);
+    expect(second.events.at(-1)!.event.type).toBe('run_finished');
   });
 });
 

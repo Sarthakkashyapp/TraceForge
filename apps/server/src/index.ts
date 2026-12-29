@@ -1,4 +1,5 @@
 import { createApi } from './api/app.js';
+import { requireUser } from './api/auth.js';
 import { geminiCheck } from './api/gemini-check.js';
 import { runRoutes } from './api/runs.js';
 import { loadConfig } from './config.js';
@@ -30,7 +31,9 @@ const manager = apiKey
     })
   : null;
 
-const api = createApi(config, undefined, check, runRoutes({ manager, store, behindCloudflare: config.RENDER }));
+const signedIn = requireUser({ jwtKey: config.CLERK_JWT_KEY, webOrigin: config.WEB_ORIGIN });
+const runs = runRoutes({ requireUser: signedIn, manager, store, behindCloudflare: config.RENDER });
+const api = createApi(config, undefined, check, runs);
 // 0.0.0.0 accepts outside connections, which hosting providers require.
 const server = api.listen(config.PORT, '0.0.0.0', (error) => {
   if (error) throw error;

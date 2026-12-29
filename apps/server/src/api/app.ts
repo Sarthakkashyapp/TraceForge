@@ -10,7 +10,7 @@ function allowWebOrigin(webOrigin: string): RequestHandler {
     if (req.method !== 'OPTIONS') return next();
     // A browser asks first before it sends JSON to another address.
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Last-Event-ID');
     res.setHeader('Access-Control-Max-Age', '600');
     res.status(204).end();
   };

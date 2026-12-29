@@ -4,6 +4,7 @@ import { useBackend, type BackendState } from '@/lib/use-backend';
 import { Button } from './button';
 import { Dashboard } from './dashboard';
 import { EndpointTable } from './endpoint-table';
+import { SignInGate } from './sign-in-gate';
 
 const statusText: Record<BackendState['status'], string> = {
   connecting: 'Connecting to the backend…',
@@ -38,7 +39,9 @@ export function BackendPanel() {
 
       {state.status === 'ready' && (
         <>
-          <Dashboard />
+          <SignInGate>
+            <Dashboard />
+          </SignInGate>
           <EndpointTable endpoints={state.endpoints} />
         </>
       )}
