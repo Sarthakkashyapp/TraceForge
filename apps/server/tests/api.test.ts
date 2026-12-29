@@ -75,6 +75,7 @@ describe('stream check', () => {
 describe('settings', () => {
   it('has local defaults and removes a trailing slash from the website address', () => {
     expect(loadConfig({})).toEqual({
+      RENDER: false,
       PORT: 4000,
       WEB_ORIGIN: 'http://localhost:3000',
       GEMINI_MODEL: 'gemini-3.5-flash-lite',

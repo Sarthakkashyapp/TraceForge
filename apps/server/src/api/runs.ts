@@ -1,17 +1,28 @@
 import express, { type Response, type Router } from 'express';
 import { z } from 'zod';
 import { describeLimits, type DecisionResult } from '../policy/approval-gate.js';
-import { RunLimitError, type RunManager } from '../runs/run-manager.js';
+import type { RunManager } from '../runs/run-manager.js';
 import { summarizeEvents } from '../runs/run-metrics.js';
+import { RunLimitError, type RunLimitCode } from '../runs/start-limits.js';
 import type { RunStore } from '../store/run-store.js';
+import { identifyVisitor, UNKNOWN_VISITOR } from './visitor.js';
 
 const startSchema = z.strictObject({ duplicateRefund: z.boolean() });
 const RUN_ID = /^run_[0-9a-f-]{36}$/;
 
-const LIMIT_MESSAGES: Record<RunLimitError['code'], string> = {
+const LIMIT_MESSAGES: Record<RunLimitCode, string> = {
   TOO_MANY_ACTIVE_RUNS: 'Other investigations are still running. Try again in a few minutes.',
-  TOO_MANY_STARTS: 'The hourly limit for new investigations is reached. Try again later.',
+  TOO_MANY_STARTS: 'This site has reached its hourly limit for new investigations.',
+  DAILY_LIMIT_REACHED: 'This site has reached its daily limit for new investigations.',
+  VISITOR_ACTIVE_LIMIT: 'You already have investigations open. Finish or stop one of them first.',
+  VISITOR_HOURLY_LIMIT: 'You have reached your hourly limit for new investigations.',
 };
+
+function describeWait(ms: number): string {
+  const minutes = Math.ceil(ms / 60_000);
+  if (minutes >= 120) return `Try again in about ${Math.ceil(minutes / 60)} hours.`;
+  return `Try again in about ${minutes === 1 ? '1 minute' : `${minutes} minutes`}.`;
+}
 const DECISION_MESSAGES: Record<Extract<DecisionResult, { ok: false }>['code'], string> = {
   INVALID_DECISION: 'The answer is not valid.',
   NOTHING_TO_DECIDE: 'There is no plan to decide on yet.',
@@ -27,6 +38,8 @@ export interface RunRoutesOptions {
   /** Null when no Gemini key is set. Saved runs can still be read. */
   manager: RunManager | null;
   store: RunStore;
+  /** True only where Cloudflare handles every request. Decides how visitors are told apart. */
+  behindCloudflare?: boolean;
   keepAliveMs?: number;
   maxOpenStreams?: number;
 }
@@ -35,7 +48,13 @@ export interface RunRoutesOptions {
  * Starts, answers, cancels and shows runs. There is no login: whoever knows a run's random ID
  * may see and control it, so no route lists the runs.
  */
-export function runRoutes({ manager, store, keepAliveMs = 15_000, maxOpenStreams = 50 }: RunRoutesOptions): Router {
+export function runRoutes({
+  manager,
+  store,
+  behindCloudflare = false,
+  keepAliveMs = 15_000,
+  maxOpenStreams = 50,
+}: RunRoutesOptions): Router {
   const router = express.Router();
   let openStreams = 0;
 
@@ -60,11 +79,16 @@ export function runRoutes({ manager, store, keepAliveMs = 15_000, maxOpenStreams
     const input = startSchema.safeParse(req.body);
     if (!input.success) return void fail(res, 400, 'INVALID_BODY', 'Send {"duplicateRefund": true or false}.');
     if (!manager) return void fail(res, 503, 'GEMINI_NOT_CONFIGURED', 'The backend has no Gemini key.');
+    const visitor = identifyVisitor(req, behindCloudflare);
+    if (visitor === UNKNOWN_VISITOR) console.warn('A start request had no usable address, so it shares one limit.');
     try {
-      res.status(202).json({ id: await manager.start(input.data) });
+      res.status(202).json({ id: await manager.start(input.data, visitor) });
     } catch (error) {
       if (!(error instanceof RunLimitError)) throw error;
-      fail(res, 429, error.code, LIMIT_MESSAGES[error.code]);
+      const { code, retryAfterMs } = error;
+      if (retryAfterMs !== null) res.setHeader('Retry-After', Math.ceil(retryAfterMs / 1000));
+      const wait = retryAfterMs === null ? '' : ` ${describeWait(retryAfterMs)}`;
+      fail(res, 429, code, LIMIT_MESSAGES[code] + wait);
     }
   });
 

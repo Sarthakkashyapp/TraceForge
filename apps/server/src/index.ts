@@ -2,28 +2,35 @@ import { createApi } from './api/app.js';
 import { geminiCheck } from './api/gemini-check.js';
 import { runRoutes } from './api/runs.js';
 import { loadConfig } from './config.js';
-import { createGeminiModel } from './llm/gemini.js';
+import { createGeminiModel, generateText } from './llm/gemini.js';
 import { startSandbox } from './mock-api/sandbox.js';
 import { RunManager } from './runs/run-manager.js';
+import { GeminiBudget } from './runs/start-limits.js';
 import { InMemoryRunStore } from './store/in-memory-run-store.js';
 
 const config = loadConfig();
 const { GEMINI_API_KEY: apiKey, GEMINI_MODEL: model } = config;
+// Every Gemini request of this server is paid from this one budget.
+const geminiBudget = new GeminiBudget();
+const checkPacer = geminiBudget.createPacer(3);
 const check = config.GEMINI_CHECK_TOKEN
-  ? geminiCheck(config.GEMINI_CHECK_TOKEN, config)
+  ? geminiCheck(config.GEMINI_CHECK_TOKEN, config, {
+      generate: (request) => generateText({ ...request, pacer: checkPacer }),
+    })
   : undefined;
 
 const store = new InMemoryRunStore();
 const manager = apiKey
   ? new RunManager({
       store,
-      createModel: () => createGeminiModel({ apiKey, model }),
+      createModel: () => createGeminiModel({ apiKey, model, pacer: geminiBudget.createPacer() }),
+      geminiBudget,
       startShop: (bugs) => startSandbox(bugs),
       log: (line) => console.log(line),
     })
   : null;
 
-const api = createApi(config, undefined, check, runRoutes({ manager, store }));
+const api = createApi(config, undefined, check, runRoutes({ manager, store, behindCloudflare: config.RENDER }));
 // 0.0.0.0 accepts outside connections, which hosting providers require.
 const server = api.listen(config.PORT, '0.0.0.0', (error) => {
   if (error) throw error;

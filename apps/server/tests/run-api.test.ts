@@ -8,6 +8,7 @@ import { createGeminiModel } from '../src/llm/gemini.js';
 import { RequestPacer } from '../src/llm/request-pacer.js';
 import { startSandbox } from '../src/mock-api/sandbox.js';
 import { RunManager, type RunManagerOptions } from '../src/runs/run-manager.js';
+import { GeminiBudget } from '../src/runs/start-limits.js';
 import { InMemoryRunStore } from '../src/store/in-memory-run-store.js';
 import type { StoredEvent } from '../src/store/run-store.js';
 import { planReply } from './approved-run.js';
@@ -25,28 +26,33 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-type Options = Partial<Pick<RunManagerOptions, 'limits' | 'maxActiveRuns' | 'maxStartsPerHour' | 'log'>> &
-  Partial<Pick<RunRoutesOptions, 'keepAliveMs' | 'maxOpenStreams'>> & { withoutKey?: boolean };
+type Options = Partial<Pick<RunManagerOptions, 'limits' | 'startLimits' | 'geminiBudget' | 'log'>> &
+  Partial<Pick<RunRoutesOptions, 'keepAliveMs' | 'maxOpenStreams' | 'behindCloudflare'>> & { withoutKey?: boolean };
 
 /** The real API over HTTP with a fake Gemini. */
 async function useRunApi(replies: FakeReply[] = [], options: Options = {}) {
   const gemini = useFakeGemini(replies);
   const store = new InMemoryRunStore();
-  const { keepAliveMs, maxOpenStreams, withoutKey, ...managerOptions } = options;
+  const { keepAliveMs, maxOpenStreams, behindCloudflare, withoutKey, ...managerOptions } = options;
   const shops = { started: 0 };
   const manager = withoutKey
     ? null
     : new RunManager({
         store,
         createModel: () =>
-          createGeminiModel({ apiKey: FAKE_KEY, model: 'gemini-test', pacer: new RequestPacer(0), retryDelayMs: 1 }),
+          createGeminiModel({
+            apiKey: FAKE_KEY,
+            model: 'gemini-test',
+            pacer: options.geminiBudget?.createPacer() ?? new RequestPacer(0),
+            retryDelayMs: 1,
+          }),
         startShop: (bugs) => {
           shops.started += 1;
           return startSandbox(bugs);
         },
         ...managerOptions,
       });
-  const runs = runRoutes({ manager, store, keepAliveMs, maxOpenStreams });
+  const runs = runRoutes({ manager, store, behindCloudflare, keepAliveMs, maxOpenStreams });
   const server = createApi({ WEB_ORIGIN }, undefined, undefined, runs).listen(0, '127.0.0.1');
   await once(server, 'listening');
   onTestFinished(() => {
@@ -55,16 +61,17 @@ async function useRunApi(replies: FakeReply[] = [], options: Options = {}) {
   });
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/runs`;
 
-  const call = async (path: string, body?: unknown) => {
+  const call = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
     const response = await fetch(url + path, {
       ...(body !== undefined && {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...headers },
         body: typeof body === 'string' ? body : JSON.stringify(body),
       }),
     });
     const text = await response.text();
-    return { status: response.status, body: text ? JSON.parse(text) : null };
+    const retryAfter = response.headers.get('retry-after');
+    return { status: response.status, body: text ? JSON.parse(text) : null, ...(retryAfter && { retryAfter }) };
   };
   const start = async (duplicateRefund = true): Promise<string> => {
     const response = await call('', { duplicateRefund });
@@ -395,7 +402,7 @@ describe('invalid and unwelcome requests', () => {
 
 describe('public limits', () => {
   it('refuses a run over the active limit, also for parallel requests, and frees the place', async () => {
-    const { call, waitFor, manager, store } = await useRunApi([planReply(), planReply(), planReply()], { maxActiveRuns: 2 });
+    const { call, waitFor, manager, store } = await useRunApi([planReply(), planReply(), planReply()], { startLimits: { maxActiveRuns: 2 } });
     const createRun = store.createRun.bind(store);
     vi.spyOn(store, 'createRun').mockImplementation(async (run) => {
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -410,7 +417,7 @@ describe('public limits', () => {
   });
 
   it('limits the starts per hour', async () => {
-    const { call, start, manager, waitFor } = await useRunApi([planReply()], { maxStartsPerHour: 1 });
+    const { call, start, manager, waitFor } = await useRunApi([planReply()], { startLimits: { maxStartsPerHour: 1 } });
     const id = await start();
     manager!.cancel(id);
     await waitFor(id, 'cancelled');
@@ -421,6 +428,132 @@ describe('public limits', () => {
     const later = Date.now() + 3_600_000;
     vi.spyOn(Date, 'now').mockReturnValue(later);
     expect((await call('', { duplicateRefund: true })).status).toBe(202);
+  });
+
+  const plans = (count: number) => Array.from({ length: count }, () => planReply());
+  /** As it arrives through Cloudflare: Render adds Cloudflare's address after whatever was sent. */
+  const from = (address: string, { 'X-Forwarded-For': sent = '', ...more }: Record<string, string> = {}) => ({
+    'CF-Connecting-IP': address,
+    'X-Forwarded-For': `${sent && `${sent}, `}${address}, 104.22.17.40`,
+    ...more,
+  });
+  const body = { duplicateRefund: true };
+
+  it('limits each visitor by the address from Cloudflare, whatever else the request claims', async () => {
+    const { call } = await useRunApi(plans(3), {
+      behindCloudflare: true,
+      startLimits: { maxStartsPerHourPerVisitor: 1 },
+    });
+    expect((await call('', body, from('198.51.100.1'))).status).toBe(202);
+    const forged: Record<string, string>[] = [
+      { 'X-Forwarded-For': '203.0.113.9' },
+      { 'X-Forwarded-For': '203.0.113.8, 203.0.113.7' },
+      { 'True-Client-IP': '203.0.113.6', 'X-Real-IP': '203.0.113.5', Forwarded: 'for=203.0.113.4' },
+    ];
+    for (const headers of forged) {
+      const answer = await call('', body, from('198.51.100.1', headers));
+      expect(answer).toMatchObject({ status: 429, body: { error: { code: 'VISITOR_HOURLY_LIMIT' } } });
+    }
+    expect((await call('', body, from('198.51.100.2'))).status).toBe(202);
+  });
+
+  it('counts requests without a usable address as one visitor', async () => {
+    const { call } = await useRunApi(plans(1), {
+      behindCloudflare: true,
+      startLimits: { maxStartsPerHourPerVisitor: 1 },
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect((await call('', body)).status).toBe(202);
+    expect(warn).toHaveBeenCalledOnce();
+    for (const address of ['nonsense', '198.51.100.1, 198.51.100.2', '']) {
+      const headers = from(address, { 'X-Forwarded-For': '203.0.113.9' });
+      expect((await call('', body, headers)).status).toBe(429);
+    }
+  });
+
+  it('gives senders who avoided Cloudflare one shared place, whoever they claim to be', async () => {
+    const { call } = await useRunApi(plans(3), { behindCloudflare: true });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const direct = (claimed: string) =>
+      call('', body, { 'CF-Connecting-IP': claimed, 'X-Forwarded-For': `${claimed}, 104.22.17.40, 192.0.2.66` });
+    const answers = await Promise.all(Array.from({ length: 10 }, (_, i) => direct(`198.51.100.${i}`)));
+    expect(answers.filter(({ status }) => status === 202)).toHaveLength(2);
+    // They cannot use up the places of a real visitor whose address they claim.
+    expect((await call('', body, from('198.51.100.0'))).status).toBe(202);
+  });
+
+  it('starts no run that the Gemini budget might not cover', async () => {
+    const pacer = new RequestPacer(0);
+    // One run may need 28 requests, so 56 cover two runs, but not after one request is spent.
+    const { call, requests, waitFor } = await useRunApi(plans(2), { geminiBudget: new GeminiBudget(56, pacer) });
+    const { id } = (await call('', body)).body;
+    await waitFor(id, 'waiting_for_approval');
+    expect(await call('', body)).toEqual({
+      status: 429,
+      body: {
+        error: { code: 'DAILY_LIMIT_REACHED', message: 'This site has reached its daily limit for new investigations.' },
+      },
+    });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('ignores all address headers where Cloudflare is not in front', async () => {
+    const { call } = await useRunApi(plans(1), { startLimits: { maxStartsPerHourPerVisitor: 1 } });
+    expect((await call('', body, from('198.51.100.1'))).status).toBe(202);
+    const other = from('198.51.100.2', { 'X-Forwarded-For': '203.0.113.9' });
+    expect((await call('', body, other)).status).toBe(429);
+  });
+
+  it('gives a visitor no extra place for parallel requests, and leaves room for others', async () => {
+    const { call, store } = await useRunApi(plans(3), { behindCloudflare: true });
+    const createRun = store.createRun.bind(store);
+    vi.spyOn(store, 'createRun').mockImplementation(async (run) => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return createRun(run);
+    });
+    const greedy = await Promise.all(Array.from({ length: 10 }, () => call('', body, from('198.51.100.1'))));
+    expect(greedy.filter(({ status }) => status === 202)).toHaveLength(2);
+    expect(greedy.filter(({ status }) => status === 429)).toHaveLength(8);
+    expect((await call('', body, from('198.51.100.2'))).status).toBe(202);
+  });
+
+  it('says how long to wait, and nothing about other visitors or the backend', async () => {
+    const { call } = await useRunApi(plans(1), { behindCloudflare: true, startLimits: { maxStartsPerDay: 1 } });
+    await call('', body, from('198.51.100.1'));
+    const answer = await call('', body, from('198.51.100.2'));
+    expect(answer).toEqual({
+      status: 429,
+      body: {
+        error: {
+          code: 'DAILY_LIMIT_REACHED',
+          message: 'This site has reached its daily limit for new investigations. Try again in about 24 hours.',
+        },
+      },
+      retryAfter: expect.stringMatching(/^86[34]\d\d$/),
+    });
+  });
+
+  it('frees the place of a run that could not be saved', async () => {
+    const { call, store } = await useRunApi(plans(1), { startLimits: { maxActiveRuns: 1 } });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(store, 'createRun').mockRejectedValueOnce(new Error('no database'));
+    expect(await call('', body)).toMatchObject({ status: 500, body: { error: { code: 'INTERNAL_ERROR' } } });
+    expect((await call('', body)).status).toBe(202);
+  });
+
+  it('never saves, shows or logs the address of a visitor', async () => {
+    const lines: string[] = [];
+    const { call, store, manager, waitFor } = await useRunApi(plans(1), {
+      behindCloudflare: true,
+      log: (line) => lines.push(line),
+    });
+    const { id } = (await call('', body, from('198.51.100.77'))).body;
+    manager!.cancel(id);
+    const shown = await waitFor(id, 'cancelled');
+    await manager!.finished(id);
+    expect(lines).toHaveLength(1);
+    const kept = [shown, lines, await store.listRuns(10), await store.listEvents(id), await store.getEvidence(id)];
+    expect(JSON.stringify(kept)).not.toContain('198.51.100');
   });
 });
 

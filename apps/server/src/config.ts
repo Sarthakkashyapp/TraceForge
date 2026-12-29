@@ -14,6 +14,11 @@ const configSchema = z.object({
     .url({ protocol: /^https?$/ })
     .default('http://localhost:3000')
     .transform((url) => new URL(url).origin),
+  /** Render sets this by itself. There, Cloudflare handles every public request. */
+  RENDER: z
+    .string()
+    .optional()
+    .transform((value) => value === 'true'),
   GEMINI_API_KEY: optionalSetting,
   GEMINI_MODEL: z
     .string()
