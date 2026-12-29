@@ -1,6 +1,6 @@
 import type { Investigation } from '../engine/investigation.js';
 import type { InvariantRule } from '../engine/invariants.js';
-import { proveFailure } from '../engine/proof.js';
+import { countRequests, proveFailure } from '../engine/proof.js';
 import { prepareReplay, type ReplayPlan } from '../engine/replay-steps.js';
 import { replayWorkflow, type StartReplaySandbox } from '../engine/replay.js';
 import type { PolicyGuard } from '../policy/policy-guard.js';
@@ -64,7 +64,7 @@ export async function replayRun(
 ): Promise<ToolOutput<'replay_workflow'>> {
   const { investigation, guard, startSandbox, signal } = context;
   const { rule, plan, limits } = prepare(context, ruleId);
-  guard.reserveReplay();
+  guard.reserveReplay(plan.steps.length);
   const replay = await replayWorkflow({
     purpose: 'reproduce',
     steps: plan.steps,
@@ -100,17 +100,21 @@ export async function minimizeRun(
   const { rule, plan, limits } = prepare(context, ruleId);
   requireViolation(investigation, rule);
 
-  const maxReplays = guard.takeReplaysForProof();
+  const { maxReplays, maxRequests } = guard.takeBudgetForProof(plan.steps.length);
   const proof = await proveFailure({
     steps: plan.steps,
     rule,
     startSandbox,
     maxReplays,
+    maxRequests,
     limits,
     signal,
   });
   // Not reached after an unexpected error, so an unclear count is never given back.
-  guard.returnReplays(maxReplays - proof.replays.length);
+  guard.returnBudget({
+    replays: maxReplays - proof.replays.length,
+    requests: maxRequests - countRequests(proof.replays),
+  });
   investigation.proofs.push({ plan, proof });
 
   const { minimization } = proof;

@@ -151,7 +151,9 @@ export const tools = {
       /** Null when the failure could not be reproduced, so nothing was minimized. */
       minimization: z.enum(['one_minimal', 'incomplete']).nullable(),
       /** Why some remaining steps may be unnecessary. Null unless minimization is incomplete. */
-      incompleteReason: z.enum(['replay_limit', 'inconclusive_replay', 'cancelled']).nullable(),
+      incompleteReason: z
+        .enum(['replay_limit', 'request_limit', 'inconclusive_replay', 'cancelled'])
+        .nullable(),
       /** The remaining steps, with their numbers from this run. */
       steps: z.array(workflowStepSchema.extend({ step })),
       verification: z.strictObject({ reproduced: count, conclusive: count, required: count }),

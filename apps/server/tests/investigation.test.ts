@@ -7,7 +7,6 @@ import { proveFailure } from '../src/engine/proof.js';
 import type { ExecutionLimits, WorkflowStepInput } from '../src/engine/workflow.js';
 import { openToolSession } from '../src/mcp/client.js';
 import { startSandbox } from '../src/mock-api/sandbox.js';
-import { PolicyGuard } from '../src/policy/policy-guard.js';
 import {
   createOrder,
   listProducts,
@@ -16,14 +15,14 @@ import {
   readPayment,
   refund,
   useFakeApi,
+  useGuard,
   useSandbox,
 } from './helpers.js';
 
 /** Starts one run and drives it only through its MCP client, as the agent will. */
 async function useRun(baseUrl: string, limits?: Partial<ExecutionLimits>) {
   const investigation = new Investigation({ baseUrl, rules: [REFUND_WITHIN_PAYMENT], limits });
-  const guard = new PolicyGuard(40);
-  guard.approve({ operationIds: operationIdSchema.options, actors: ['userA'] });
+  const { guard } = useGuard();
   const client = await openToolSession({ investigation, guard, startSandbox });
   onTestFinished(() => client.close());
 

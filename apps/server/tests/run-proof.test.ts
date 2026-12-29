@@ -7,7 +7,6 @@ import type { ReplaySandbox, StartReplaySandbox } from '../src/engine/replay.js'
 import type { ExecutionLimits, WorkflowStepInput } from '../src/engine/workflow.js';
 import { openToolSession } from '../src/mcp/client.js';
 import { startSandbox } from '../src/mock-api/sandbox.js';
-import { PolicyGuard } from '../src/policy/policy-guard.js';
 import {
   createOrder,
   listProducts,
@@ -17,6 +16,7 @@ import {
   refund,
   useFakeApi,
   useSandbox,
+  useGuard,
 } from './helpers.js';
 
 const ruleId = REFUND_WITHIN_PAYMENT.id;
@@ -38,8 +38,7 @@ async function useRun(
     rules: [REFUND_WITHIN_PAYMENT],
     limits: options.limits,
   });
-  const guard = new PolicyGuard(40, options.maxReplays);
-  guard.approve({ operationIds: operationIdSchema.options, actors: ['userA'] });
+  const { guard, setApproval } = useGuard({ maxReplays: options.maxReplays });
   const client = await openToolSession({
     investigation,
     guard,
@@ -49,6 +48,7 @@ async function useRun(
   return {
     client,
     guard,
+    setApproval,
     investigation,
     execute: async (steps: AgentStep[]) => {
       for (const step of steps) {
@@ -425,7 +425,7 @@ describe('replay budget', () => {
   it('replays only operations that are still approved', async () => {
     const run = await useRun();
     await run.execute(duplicateRefund);
-    run.guard.approve({ operationIds: ['listProducts'], actors: ['userA'] });
+    run.setApproval({ operationIds: ['listProducts'], actors: ['userA'] });
     expect(await run.replay()).toMatchObject({ error: { code: 'APPROVAL_REQUIRED' } });
     expect(await run.minimize()).toMatchObject({ error: { code: 'APPROVAL_REQUIRED' } });
     expect(run.guard.remainingReplays).toBe(30);

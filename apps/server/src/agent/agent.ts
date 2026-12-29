@@ -1,36 +1,60 @@
-import { END, ReducedValue, START, StateGraph, StateSchema } from '@langchain/langgraph';
+import {
+  Command,
+  END,
+  interrupt,
+  isInterrupted,
+  MemorySaver,
+  ReducedValue,
+  START,
+  StateGraph,
+  StateSchema,
+} from '@langchain/langgraph';
 import { z } from 'zod';
 import {
   GeminiError,
   toolResultStep,
   userStep,
   type AskModel,
+  type ModelReply,
   type OpaqueStep,
   type ToolCall,
 } from '../llm/gemini.js';
 import type { RateLimitInfo } from '../llm/rate-limit.js';
 import type { ToolClient, ToolResult } from '../mcp/client.js';
 import { tools as knownTools, type ToolName, type ToolOutput } from '../mcp/tools.js';
-import { START_MESSAGE } from './prompt.js';
+import type { ApprovalGate, ApprovalRequest, ApprovalStatus } from '../policy/approval-gate.js';
+import { planTool, reviewPlan, type PlanContext } from './plan.js';
+import { PLAN_MESSAGE, writeInstructions, writePlanInstructions, writeStartMessage } from './prompt.js';
 
 export interface AgentLimits {
-  /** Replies we ask Gemini for. */
+  /** Replies we ask Gemini for, planning included. */
   maxDecisions: number;
   /** Checked before each decision, so the last one can go over by its own size. */
   maxTokens: number;
   maxToolCalls: number;
-  /** Covers decisions and tool calls. The final proof has its own replay limit. */
+  /** Covers decisions and tool calls after approval. The final proof has its own replay limit. */
   maxDurationMs: number;
+  /** Covers planning only. The wait for the user has its own time limit. */
+  maxPlanningMs: number;
 }
+
+/** The first plan and two corrections. */
+export const MAX_PLAN_ATTEMPTS = 3;
 
 export const DEFAULT_AGENT_LIMITS: AgentLimits = {
   maxDecisions: 25,
   maxTokens: 200_000,
   maxToolCalls: 60,
   maxDurationMs: 5 * 60_000,
+  maxPlanningMs: 2 * 60_000,
 };
 
 export type StopReason =
+  | 'plan_invalid'
+  | 'plan_rejected'
+  | 'approval_expired'
+  /** Something tried to continue without an approval. */
+  | 'not_approved'
   | 'cancelled'
   | 'proof_verified'
   | 'model_finished'
@@ -52,6 +76,10 @@ interface ProofAttempt {
 
 /** Safe to log or show: our own names, numbers and codes only, never reasoning or arguments. */
 export type AgentEvent =
+  /** For the user who decides. Its text was written by Gemini, so show it as plain text. */
+  | { type: 'approval_requested'; request: ApprovalRequest }
+  | { type: 'approval_decided'; status: ApprovalStatus }
+  | { type: 'plan_invalid'; attempt: number; problems: string[] }
   | { type: 'decision'; number: number; totalTokens: number; toolCalls: number }
   | { type: 'retry'; errorCode: string; rateLimit: RateLimitInfo | null; waitMs: number }
   | { type: 'tool'; name: ToolName | 'unknown_tool'; operationId?: string; result: string; invalidFields?: string[] }
@@ -73,13 +101,18 @@ export interface AgentResult {
   proofs: Proof[];
   /** What Gemini said when it stopped by itself. A claim, not evidence. */
   closingText: string | null;
+  /** The duration leaves out the wait for the user. */
   usage: { decisions: number; totalTokens: number; toolCalls: number; durationMs: number };
 }
 
 export interface AgentOptions {
-  tools: ToolClient;
+  runId: string;
   askModel: AskModel;
-  instructions: string;
+  planContext: PlanContext;
+  /** Decides whether the run may act. The graph only asks it; it never tells it anything but the plan. */
+  gate: ApprovalGate;
+  /** Creates the shop and its tools. Called once, and only after approval. */
+  openTools: () => Promise<ToolClient>;
   limits?: Partial<AgentLimits>;
   onEvent?: (event: AgentEvent) => void;
   /** Abort it to cancel the run. The evidence so far is still returned. */
@@ -94,6 +127,8 @@ const list = <Item>() =>
 
 /** Plain data only. Clients, keys and settings are never part of the state. */
 const AgentState = new StateSchema({
+  planning: list<OpaqueStep>(),
+  planAttempts: z.number().default(0),
   conversation: list<OpaqueStep>(),
   proofs: list<ProofAttempt>(),
   pendingCalls: z.array(z.custom<ToolCall>()).default(() => []),
@@ -145,43 +180,61 @@ function decideVerdict(stopReason: StopReason, rules: RuleResult[], proofs: Proo
   return allPassed && stopReason === 'model_finished' ? 'no_violation_found' : 'inconclusive';
 }
 
+const REFUSALS: Record<ApprovalStatus, StopReason | null> = {
+  approved: null,
+  pending: 'not_approved',
+  rejected: 'plan_rejected',
+  expired: 'approval_expired',
+  cancelled: 'cancelled',
+};
+
 /**
- * Runs one investigation: decide -> act -> decide, until something ends it, then finish.
- * Gemini only chooses tools. Code runs them, enforces every limit and decides the verdict.
+ * Builds the graph of one run: propose -> approval -> prepare -> decide -> act -> decide ... -> finish.
+ * Gemini only writes a plan and chooses tools. Code runs them, enforces every limit and
+ * decides the verdict. Exported so that tests can attack it directly.
  */
-export async function runAgent(options: AgentOptions): Promise<AgentResult> {
+export function createAgentGraph(options: AgentOptions) {
   refuseTracing();
-  const { tools, askModel, instructions, signal, onEvent = () => {} } = options;
+  const { runId, askModel, planContext, gate, openTools, signal, onEvent = () => {} } = options;
   const limits = { ...DEFAULT_AGENT_LIMITS, ...options.limits };
   // NaN would make every comparison false and silently remove a limit.
   if (Object.values(limits).some((limit) => !Number.isInteger(limit) || limit < 1)) {
     throw new RangeError('Agent limits must be whole numbers of 1 or more.');
   }
-  const declarations = await tools.listTools();
-  const startedAt = performance.now();
-  const timeUp = AbortSignal.timeout(limits.maxDurationMs);
-  const interrupted = signal ? AbortSignal.any([signal, timeUp]) : timeUp;
+  /** Exists only after approval. Without it, no node can reach the shop. */
+  let tools: ToolClient | null = null;
+  let declarations: Awaited<ReturnType<ToolClient['listTools']>> = [];
+  let instructions = '';
+  let timeUp = AbortSignal.timeout(limits.maxPlanningMs);
+  const isInterruptedNow = () => Boolean(signal?.aborted) || timeUp.aborted;
   const interruption = (): StopReason => (signal?.aborted ? 'cancelled' : 'time_limit');
 
   const stop = (stopReason: StopReason, errorCode: string | null = null) => {
     onEvent({ type: 'stopped', reason: stopReason, errorCode });
     return { stopReason, errorCode, pendingCalls: [] };
   };
+  /** Asks the gate, never the graph: a resume value or a jump to another node proves nothing. */
+  const refusal = (): StopReason | null => (gate.status ? REFUSALS[gate.status] : 'not_approved');
 
-  async function decide(state: typeof AgentState.State): Promise<typeof AgentState.Update> {
-    if (interrupted.aborted) return stop(interruption());
-    if (state.decisions >= limits.maxDecisions) return stop('decision_limit');
-    if (state.totalTokens >= limits.maxTokens) return stop('token_limit');
-    if (state.toolCalls >= limits.maxToolCalls) return stop('tool_call_limit');
+  type State = typeof AgentState.State;
+  type Update = typeof AgentState.Update;
+
+  /** Checks every limit, then asks Gemini once. Planning and testing share the same limits. */
+  async function ask(
+    state: State,
+    request: Pick<Parameters<AskModel>[0], 'instructions' | 'conversation' | 'tools'>,
+  ): Promise<{ reply: ModelReply; update: Update } | { reply: null; update: Update }> {
+    const refuse = (reason: StopReason) => ({ reply: null, update: stop(reason) });
+    if (isInterruptedNow()) return refuse(interruption());
+    if (state.decisions >= limits.maxDecisions) return refuse('decision_limit');
+    if (state.totalTokens >= limits.maxTokens) return refuse('token_limit');
+    if (state.toolCalls >= limits.maxToolCalls) return refuse('tool_call_limit');
 
     const decisions = state.decisions + 1;
     try {
-      const { conversation } = state;
       const reply = await askModel({
-        instructions,
-        conversation,
-        tools: declarations,
-        signal: interrupted,
+        ...request,
+        signal: signal ? AbortSignal.any([signal, timeUp]) : timeUp,
         onRetry: ({ error, waitMs }) =>
           onEvent({
             type: 'retry',
@@ -192,21 +245,95 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
       });
       const totalTokens = state.totalTokens + reply.totalTokens;
       onEvent({ type: 'decision', number: decisions, totalTokens, toolCalls: reply.calls.length });
-      const update = { conversation: reply.steps, decisions, totalTokens };
-      if (reply.calls.length > 0) return { ...update, pendingCalls: reply.calls };
-      return { ...update, ...stop('model_finished'), closingText: reply.text.trim() || null };
+      return { reply, update: { decisions, totalTokens } };
     } catch (error) {
-      if (interrupted.aborted) return { decisions, ...stop(interruption()) };
+      if (isInterruptedNow()) return { reply: null, update: { decisions, ...stop(interruption()) } };
       if (error instanceof GeminiError) {
         const rateLimit = error.rateLimit ?? null;
-        return { decisions, rateLimit, ...stop('model_error', error.code) };
+        return { reply: null, update: { decisions, rateLimit, ...stop('model_error', error.code) } };
       }
       throw error;
     }
   }
 
+  /** Asks Gemini for a plan and checks all of it. Only a valid plan is submitted for approval. */
+  async function propose(state: State): Promise<Update> {
+    const { reply, update } = await ask(state, {
+      instructions: writePlanInstructions(planContext),
+      conversation: [userStep(PLAN_MESSAGE), ...state.planning],
+      tools: [planTool],
+    });
+    if (!reply) return update;
+    const review = reviewPlan(reply, planContext);
+    if (review.ok) {
+      // Cancelled or out of time while Gemini answered: do not bother the user.
+      if (isInterruptedNow()) return { ...update, ...stop(interruption()) };
+      onEvent({ type: 'approval_requested', request: gate.request(review.plan, review.scope) });
+      return update;
+    }
+    const planAttempts = state.planAttempts + 1;
+    onEvent({ type: 'plan_invalid', attempt: planAttempts, problems: review.problems });
+    if (planAttempts >= MAX_PLAN_ATTEMPTS) return { ...update, ...stop('plan_invalid') };
+    const answer = { ok: false, error: { code: 'INVALID_PLAN', problems: review.problems } };
+    const corrections =
+      reply.calls.length > 0
+        ? reply.calls.map((call) => toolResultStep(call, answer))
+        : [userStep(JSON.stringify(answer))];
+    return { ...update, planAttempts, planning: [...reply.steps, ...corrections] };
+  }
+
+  /**
+   * Pauses until the gate has an answer. LangGraph runs this node again from its first line
+   * when it resumes, so it must not do anything else. The resume value is never read: any
+   * value would resume the graph, so with a pending request the node just pauses again.
+   */
+  function approval(): Update {
+    while (gate.status === 'pending') interrupt({ waitingFor: 'approval' });
+    if (gate.status) onEvent({ type: 'approval_decided', status: gate.status });
+    const reason = refusal();
+    return reason ? stop(reason) : {};
+  }
+
+  /**
+   * Creates the shop and starts the clock. The first point where anything can be sent.
+   * There must be no `await` between these checks and openTools: then nothing can cancel the
+   * run in between, and an approval, once given, never changes.
+   */
+  async function prepare(): Promise<Update> {
+    const reason = refusal();
+    if (reason) return stop(reason);
+    if (signal?.aborted) return stop('cancelled');
+    const { plan, scope } = gate.record!;
+    try {
+      tools = await openTools();
+      declarations = await tools.listTools();
+    } catch {
+      // The message could hold internal details.
+      return stop('tool_error', 'SANDBOX_FAILED');
+    }
+    instructions = writeInstructions(scope);
+    timeUp = AbortSignal.timeout(limits.maxDurationMs);
+    return { conversation: [userStep(writeStartMessage(plan))] };
+  }
+
+  async function decide(state: State): Promise<Update> {
+    const reason = refusal() ?? (tools ? null : 'not_approved');
+    if (reason) return stop(reason);
+    const { reply, update } = await ask(state, {
+      instructions,
+      conversation: state.conversation,
+      tools: declarations,
+    });
+    if (!reply) return update;
+    const answered = { ...update, conversation: reply.steps };
+    if (reply.calls.length > 0) return { ...answered, pendingCalls: reply.calls };
+    return { ...answered, ...stop('model_finished'), closingText: reply.text.trim() || null };
+  }
+
   /** Runs the calls of one reply in order. Later calls may depend on earlier ones. */
-  async function act(state: typeof AgentState.State): Promise<typeof AgentState.Update> {
+  async function act(state: State): Promise<Update> {
+    const reason = refusal();
+    if (!tools || reason) return stop(reason ?? 'not_approved');
     const results: OpaqueStep[] = [];
     const proofs: ProofAttempt[] = [];
     let { toolCalls, requests, rules } = state;
@@ -220,7 +347,7 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
         results.push(toolResultStep(call, { ok: false, error: { code: 'SKIPPED', message } }));
         continue;
       }
-      if (interrupted.aborted) return { ...progress(), ...stop(interruption()) };
+      if (isInterruptedNow()) return { ...progress(), ...stop(interruption()) };
       if (toolCalls >= limits.maxToolCalls) return { ...progress(), ...stop('tool_call_limit') };
       toolCalls += 1;
       if (call.name === 'execute_request') requests += 1;
@@ -257,7 +384,8 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
   }
 
   /** Reads the final evidence and proves any violation that still needs a proof. */
-  async function finish(state: typeof AgentState.State): Promise<typeof AgentState.Update> {
+  async function finish(state: State): Promise<Update> {
+    if (!tools) return {};
     // If the final read fails, an older violation still counts, but an older pass does not.
     let rules: RuleResult[] = state.rules.filter((rule) => rule.status === 'violated');
     let { errorCode } = state;
@@ -282,26 +410,55 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
   }
 
   const graph = new StateGraph(AgentState)
+    .addNode('propose', propose)
+    .addNode('approval', approval)
+    .addNode('prepare', prepare)
     .addNode('decide', decide)
     .addNode('act', act)
     .addNode('finish', finish)
-    .addEdge(START, 'decide')
+    .addEdge(START, 'propose')
+    .addConditionalEdges(
+      'propose',
+      (state) => (state.stopReason ? 'finish' : gate.status ? 'approval' : 'propose'),
+      ['propose', 'approval', 'finish'],
+    )
+    .addConditionalEdges('approval', (state) => (state.stopReason ? 'finish' : 'prepare'), ['prepare', 'finish'])
+    .addConditionalEdges('prepare', (state) => (state.stopReason ? 'finish' : 'decide'), ['decide', 'finish'])
     .addConditionalEdges('decide', (state) => (state.stopReason ? 'finish' : 'act'), ['act', 'finish'])
     .addConditionalEdges('act', (state) => (state.stopReason ? 'finish' : 'decide'), ['decide', 'finish'])
     .addEdge('finish', END)
-    .compile();
+    // Pausing needs a checkpointer. This one is new for every run and disappears with it.
+    .compile({ checkpointer: new MemorySaver() });
 
-  const final = await graph.invoke(
-    { conversation: [userStep(START_MESSAGE)] },
+  const config = {
+    configurable: { thread_id: runId },
     // Two graph steps per decision. Our own limits always end the run first.
-    { recursionLimit: 2 * limits.maxDecisions + 5 },
-  );
+    recursionLimit: 2 * limits.maxDecisions + 10,
+  };
+  return { graph, config };
+}
+
+/** Runs one investigation. It waits in the middle until the gate has the user's answer. */
+export async function runAgent(options: AgentOptions): Promise<AgentResult> {
+  const { gate, signal, onEvent = () => {} } = options;
+  const { graph, config } = createAgentGraph(options);
+  const startedAt = performance.now();
+  let waitedMs = 0;
+  let final = await graph.invoke({}, config);
+  if (isInterrupted(final)) {
+    const pausedAt = performance.now();
+    await gate.settled();
+    waitedMs = performance.now() - pausedAt;
+    // The value only wakes the graph. The approval node reads the answer from the gate.
+    final = await graph.invoke(new Command({ resume: true }), config);
+  }
 
   // The conversation is left out on purpose: it holds Gemini's private reasoning.
   const { rules, errorCode, rateLimit, closingText, decisions, totalTokens, toolCalls } = final;
   const proofs = final.proofs.map(({ proof }) => proof);
   let stopReason = final.stopReason!;
-  if (signal?.aborted && stopReason !== 'cancelled' && stopReason !== 'proof_verified') {
+  const alreadyFinal: StopReason[] = ['cancelled', 'proof_verified', 'plan_rejected', 'approval_expired'];
+  if (signal?.aborted && !alreadyFinal.includes(stopReason)) {
     // Cancelled during the last step, for example while code was proving a violation.
     stopReason = 'cancelled';
     onEvent({ type: 'stopped', reason: stopReason, errorCode });
@@ -318,7 +475,7 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
       decisions,
       totalTokens,
       toolCalls,
-      durationMs: Math.round(performance.now() - startedAt),
+      durationMs: Math.round(performance.now() - startedAt - waitedMs),
     },
   };
 }

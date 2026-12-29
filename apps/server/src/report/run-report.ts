@@ -1,4 +1,5 @@
 import type { AgentResult } from '../agent/agent.js';
+import type { ApprovalRecord } from '../policy/approval-gate.js';
 import { operations, type MockUser, type OperationId } from '../contracts/shop-api.js';
 import type { ExecutionRecord } from '../engine/executor.js';
 import { outcomeIsUncertain, type Investigation } from '../engine/investigation.js';
@@ -40,7 +41,7 @@ export interface ReportedProof {
   status: SavedProof['proof']['status'];
   /** Null when the failure could not be reproduced, so nothing was shortened. */
   minimization: 'one_minimal' | 'incomplete' | null;
-  incompleteReason: 'replay_limit' | 'inconclusive_replay' | 'cancelled' | null;
+  incompleteReason: 'replay_limit' | 'request_limit' | 'inconclusive_replay' | 'cancelled' | null;
   steps: ReproductionStep[];
   verification: {
     reproduced: number;
@@ -100,6 +101,8 @@ export interface RunReport {
   complete: boolean;
   stopReason: AgentResult['stopReason'];
   errorCode: string | null;
+  /** The plan and what the user decided. Null when no valid plan was proposed. */
+  approval: ApprovalRecord | null;
   rules: ReportedRule[];
   findings: Finding[];
   operations: ReportedOperation[];
@@ -213,9 +216,20 @@ function findSuspicions({ attempts }: Investigation): Finding[] {
   });
 }
 
+/** Reasons that end a run before anything is tested. */
+const NOTHING_TESTED: Partial<Record<AgentResult['stopReason'], string>> = {
+  plan_invalid: 'No valid plan was proposed, so nothing was tested.',
+  plan_rejected: 'The user rejected the plan, so nothing was tested.',
+  approval_expired: 'The plan was not approved in time, so nothing was tested.',
+  not_approved: 'The run had no approval, so it was stopped.',
+};
+
 function listLimitations(result: AgentResult, complete: boolean, refunds: RefundAttempt[]): string[] {
   const limitations: string[] = [];
-  if (result.stopReason === 'cancelled') {
+  const nothingTested = NOTHING_TESTED[result.stopReason];
+  if (nothingTested) {
+    limitations.push(nothingTested);
+  } else if (result.stopReason === 'cancelled') {
     limitations.push('The run was cancelled. Only evidence collected before that is included.');
   } else if (!complete) {
     limitations.push(`The run ended early (${result.stopReason}), so some ideas were not tested.`);
@@ -230,7 +244,11 @@ function listLimitations(result: AgentResult, complete: boolean, refunds: Refund
  * Builds the report from recorded evidence, using code only. Gemini writes no part of it,
  * and its closing text is left out, because it is a claim and not evidence.
  */
-export function buildRunReport(investigation: Investigation, result: AgentResult): RunReport {
+export function buildRunReport(
+  investigation: Investigation,
+  result: AgentResult,
+  approval: ApprovalRecord | null = null,
+): RunReport {
   const broken = findBrokenRules(investigation, result);
   const refunds = listRefundAttempts(investigation.attempts);
   const complete = result.stopReason === 'model_finished' || result.stopReason === 'proof_verified';
@@ -251,6 +269,7 @@ export function buildRunReport(investigation: Investigation, result: AgentResult
     complete,
     stopReason: result.stopReason,
     errorCode: result.errorCode,
+    approval: structuredClone(approval),
     rules,
     findings: [...broken, ...findSuspicions(investigation)],
     operations: investigation.attempts.map(({ number, step, record, error }) => ({

@@ -1,3 +1,5 @@
+import { operationIdSchema, type MockUser, type OperationId } from '../src/contracts/shop-api.js';
+import { PolicyGuard } from '../src/policy/policy-guard.js';
 import { once } from 'node:events';
 import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -53,3 +55,48 @@ export const refund = (amount: number): WorkflowStepInput => ({
   pathParams: { id: '$payment.id' },
   body: { amount },
 });
+
+export interface TestApproval {
+  operationIds: readonly OperationId[];
+  actors: readonly MockUser[];
+}
+export const approveAll: TestApproval = { operationIds: operationIdSchema.options, actors: ['userA'] };
+
+/**
+ * A guard whose gate says whatever the test wants, to test the guard and the tools alone.
+ * approval-flow.test.ts tests them with the real gate.
+ */
+export function useGuard({
+  approval = approveAll,
+  maxRequests = 40,
+  maxTotalRequests = 300,
+  maxReplays = 30,
+  maxRequestsPerOperation = maxRequests,
+  cancelled,
+}: {
+  approval?: TestApproval | null;
+  maxRequests?: number;
+  maxTotalRequests?: number;
+  maxReplays?: number;
+  maxRequestsPerOperation?: number;
+  cancelled?: AbortSignal;
+} = {}) {
+  let current = approval;
+  const gate = {
+    grantFor: () =>
+      current && {
+        rules: [],
+        actors: [...current.actors],
+        operations: current.operationIds.map((operationId) => ({
+          operationId,
+          method: '',
+          path: '',
+          changesState: true,
+          maxRequests: maxRequestsPerOperation,
+        })),
+        limits: { maxRequests, maxTotalRequests, maxReplays, maxDecisions: 1, maxToolCalls: 1, maxTokens: 1, maxDurationMs: 1 },
+      },
+  };
+  const guard = new PolicyGuard({ runId: 'run_test', gate, maxRequests, maxTotalRequests, maxReplays, cancelled });
+  return { guard, setApproval: (next: TestApproval | null) => void (current = next) };
+}

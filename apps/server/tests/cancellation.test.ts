@@ -1,15 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentEvent } from '../src/agent/agent.js';
-import { investigateSandbox } from '../src/agent/investigate-sandbox.js';
 import { operationIdSchema } from '../src/contracts/shop-api.js';
 import { REFUND_WITHIN_PAYMENT } from '../src/engine/invariants.js';
 import { proveFailure } from '../src/engine/proof.js';
 import { createGeminiModel } from '../src/llm/gemini.js';
 import { RequestPacer } from '../src/llm/request-pacer.js';
 import { startSandbox } from '../src/mock-api/sandbox.js';
-import { PolicyGuard } from '../src/policy/policy-guard.js';
+import { planReply, runApproved } from './approved-run.js';
 import { FAKE_KEY, useFakeGemini, type FakeReply } from './fake-gemini.js';
-import { createOrder, listProducts, payOrder, refund } from './helpers.js';
+import { createOrder, listProducts, payOrder, refund, useGuard } from './helpers.js';
 
 const ruleId = REFUND_WITHIN_PAYMENT.id;
 const execute = (...steps: object[]): FakeReply => ({
@@ -33,7 +32,7 @@ async function runAndCancel(
   options: { bug?: boolean; pacer?: RequestPacer; rateLimitDelayMs?: number } = {},
 ) {
   const controller = new AbortController();
-  const gemini = useFakeGemini(replies);
+  const gemini = useFakeGemini([planReply(), ...replies]);
   const events: AgentEvent[] = [];
   const sandboxes = { started: 0, closed: 0 };
   let cancelledAt = 0;
@@ -45,9 +44,9 @@ async function runAndCancel(
     controller.abort();
   };
 
-  const running = investigateSandbox({
+  const running = runApproved({
     signal: controller.signal,
-    approval: { operationIds: operationIdSchema.options, actors: ['userA'] },
+    available: { operationIds: operationIdSchema.options, actors: ['userA'] },
     rules: [REFUND_WITHIN_PAYMENT],
     askModel: createGeminiModel({
       apiKey: FAKE_KEY,
@@ -95,12 +94,12 @@ const isTool = (count: number) => {
 };
 
 describe('cancelling a run', () => {
-  it('before it starts: nothing is asked or sent', async () => {
+  it('while the shop starts after approval: nothing is sent', async () => {
     const { result } = await runAndCancel(tested, { sandbox: 1 });
     expect(result).toMatchObject({
       verdict: 'inconclusive',
       stopReason: 'cancelled',
-      usage: { decisions: 0, toolCalls: 0 },
+      usage: { decisions: 1, toolCalls: 0 },
       report: { outcome: 'inconclusive', complete: false, operations: [] },
     });
   });
@@ -128,11 +127,11 @@ describe('cancelling a run', () => {
     // Long enough for the test to fail if the wait ignores the cancellation.
     const { result } = await runAndCancel(
       tested,
-      { event: isTool(1), afterMs: 50 },
+      { event: (event) => event.type === 'approval_decided', afterMs: 50 },
       { pacer: new RequestPacer(30_000) },
     );
-    expect(result).toMatchObject({ stopReason: 'cancelled', usage: { toolCalls: 1 } });
-    expect(result.report.operations).toHaveLength(1);
+    expect(result).toMatchObject({ stopReason: 'cancelled', usage: { decisions: 2, toolCalls: 0 } });
+    expect(result.report.operations).toHaveLength(0);
   });
 
   it('while waiting to retry after a rate limit', async () => {
@@ -229,8 +228,7 @@ describe('cancelling a run', () => {
 describe('the backend', () => {
   it('refuses requests and replays after a cancellation, whoever asks', () => {
     const controller = new AbortController();
-    const guard = new PolicyGuard(5, 30, controller.signal);
-    guard.approve({ operationIds: ['listProducts'], actors: ['userA'] });
+    const { guard } = useGuard({ maxRequests: 5, cancelled: controller.signal });
     expect(guard.reserve('listProducts', 'userA')).toBe(1);
     controller.abort();
     expect(() => guard.reserve('listProducts', 'userA')).toThrow('cancelled');

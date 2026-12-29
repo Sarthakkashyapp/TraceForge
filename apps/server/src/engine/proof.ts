@@ -30,19 +30,29 @@ export interface ProofResult {
   replays: ReplayRecord[];
 }
 
+export const countRequests = (replays: readonly ReplayRecord[]): number =>
+  replays.reduce((total, { steps }) => total + steps.length, 0);
+
 /** Reproduces a suspected failure, minimizes it, then verifies it in new sandboxes. */
 export async function proveFailure(options: {
   steps: readonly WorkflowStepInput[];
   rule: InvariantRule;
   startSandbox: StartReplaySandbox;
   maxReplays?: number;
+  /** The most requests that all replays may send together. No limit if left out. */
+  maxRequests?: number;
   limits?: Partial<ExecutionLimits>;
   /** Stops new replays. What already ran is kept, and too few final replays stay inconclusive. */
   signal?: AbortSignal;
 }): Promise<ProofResult> {
-  const { rule, startSandbox, limits, signal, maxReplays = DEFAULT_MAX_REPLAYS } = options;
+  const { rule, startSandbox, limits, signal } = options;
+  const { maxReplays = DEFAULT_MAX_REPLAYS, maxRequests = Infinity } = options;
   if (maxReplays < MIN_PROOF_REPLAYS) {
     throw new RangeError(`maxReplays must be at least ${MIN_PROOF_REPLAYS}.`);
+  }
+  // Written this way round so that a limit that is not a number is refused.
+  if (!(maxRequests >= MIN_PROOF_REPLAYS * options.steps.length)) {
+    throw new RangeError('maxRequests is too small for a complete proof.');
   }
 
   const originalSteps = structuredClone([...options.steps]);
@@ -72,6 +82,8 @@ export async function proveFailure(options: {
     replays.push(record);
     return record;
   };
+  /** Counts whole replays, even if one stopped early, so the real number is never higher. */
+  const requestsLeft = () => maxRequests - countRequests(replays);
   const finish = (status: ProofResult['status']): ProofResult => ({
     status,
     rule,
@@ -88,6 +100,9 @@ export async function proveFailure(options: {
     if (signal?.aborted) return 'cancelled';
     // Always leave enough replays for the final verification.
     if (replays.length >= maxReplays - REQUIRED_VERIFICATIONS) return 'replay_limit';
+    // The final verification must also fit if this attempt fails and its step has to stay.
+    const forVerification = REQUIRED_VERIFICATIONS * (candidate.length + 1);
+    if (requestsLeft() < candidate.length + forVerification) return 'request_limit';
     const { id, outcome } = await replay('minimize', candidate);
     return { replayId: id, outcome };
   });
@@ -96,6 +111,7 @@ export async function proveFailure(options: {
   while (
     verification.conclusive < REQUIRED_VERIFICATIONS &&
     replays.length < maxReplays &&
+    requestsLeft() >= minimization.steps.length &&
     !signal?.aborted
   ) {
     const { outcome } = await replay('verify', minimization.steps);

@@ -36,6 +36,7 @@ export function useFakeGemini(replies: (FakeReply | ((results: unknown[]) => Fak
   let expected: Step[] = [];
   let expectedCalls: { id: unknown; name: unknown }[] = [];
   let turn = 0;
+  let wasPlanning = false;
 
   vi.stubGlobal('fetch', async (url: string | URL, init: RequestInit = {}) => {
     if (!String(url).startsWith('https://generativelanguage.googleapis.com/')) {
@@ -43,13 +44,22 @@ export function useFakeGemini(replies: (FakeReply | ((results: unknown[]) => Fak
     }
     const body = JSON.parse(String(init.body)) as GeminiRequestBody;
     requests.push(body);
+    // The investigation starts a new conversation after the plan was approved.
+    const isPlanning = body.tools?.some(({ name }) => name === 'propose_plan') ?? false;
+    if (wasPlanning && !isPlanning) {
+      expected = [];
+      expectedCalls = [];
+    }
+    wasPlanning = isPlanning;
 
     const added = body.input.slice(expected.length);
     if (!isDeepStrictEqual(body.input.slice(0, expected.length), expected)) {
       problems.push(`request ${requests.length}: earlier steps were changed`);
     }
     if (expected.length > 0) {
-      const answered = added.map((step) => ({ id: step.call_id, name: step.name }));
+      const answered = added
+        .filter((step) => step.type === 'function_result')
+        .map((step) => ({ id: step.call_id, name: step.name }));
       if (!isDeepStrictEqual(answered, expectedCalls)) {
         problems.push(`request ${requests.length}: calls and results do not match`);
       }

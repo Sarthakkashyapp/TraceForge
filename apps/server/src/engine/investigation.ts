@@ -42,13 +42,14 @@ export class Investigation {
   readonly limits: ExecutionLimits;
   readonly #attempts: Attempt[] = [];
   readonly #bindings: Bindings = new Map();
-  readonly #baseUrl: string;
+  readonly #baseUrl: string | null;
   /** The first state-changing request whose result we do not know. */
   #uncertainAttempt: number | null = null;
   #lastRun: Promise<unknown> = Promise.resolve();
 
   constructor(options: {
-    baseUrl: string;
+    /** Null when the run ended before it had a shop. Such a run can send nothing. */
+    baseUrl: string | null;
     rules: readonly InvariantRule[];
     /** The policy guard limits the number of requests, not this class. */
     limits?: Partial<Omit<ExecutionLimits, 'maxRequests'>>;
@@ -91,6 +92,7 @@ export class Investigation {
   }
 
   async #runNow(number: number, step: WorkflowStep): Promise<Attempt> {
+    if (this.#baseUrl === null) throw new Error('This run has no shop.');
     let record: ExecutionRecord | null = null;
     let error: Attempt['error'] = null;
     try {

@@ -1,15 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentResult } from '../src/agent/agent.js';
-import { operationIdSchema } from '../src/contracts/shop-api.js';
 import { Investigation } from '../src/engine/investigation.js';
 import { REFUND_WITHIN_PAYMENT } from '../src/engine/invariants.js';
 import { explainUntestedLimit, listRefundAttempts } from '../src/engine/refund-evidence.js';
 import type { WorkflowStepInput } from '../src/engine/workflow.js';
 import { openToolSession } from '../src/mcp/client.js';
 import { startSandbox } from '../src/mock-api/sandbox.js';
-import { PolicyGuard } from '../src/policy/policy-guard.js';
 import { buildRunReport } from '../src/report/run-report.js';
-import { createOrder, listProducts, payOrder, refund, useFakeApi, useSandbox } from './helpers.js';
+import { createOrder, listProducts, payOrder, refund, useFakeApi, useGuard, useSandbox } from './helpers.js';
 
 const ruleId = REFUND_WITHIN_PAYMENT.id;
 
@@ -24,8 +22,7 @@ async function record(
     // Short only for shops that never answer: a healthy one can be slow on a busy computer.
     limits: options.baseUrl ? { requestTimeoutMs: 1_000 } : undefined,
   });
-  const guard = new PolicyGuard(40);
-  guard.approve({ operationIds: operationIdSchema.options, actors: ['userA'] });
+  const { guard } = useGuard();
   const startReplay = () => startSandbox({ duplicateRefund: options.replayBug ?? true });
   const client = await openToolSession({ investigation, guard, startSandbox: startReplay });
   for (const step of steps) await client.callTool('execute_request', step);

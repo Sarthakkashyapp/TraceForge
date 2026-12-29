@@ -1,14 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runAgent, type AgentEvent, type AgentLimits } from '../src/agent/agent.js';
-import { investigateSandbox, type SandboxInvestigation } from '../src/agent/investigate-sandbox.js';
-import { writeInstructions } from '../src/agent/prompt.js';
+import type { SandboxInvestigation } from '../src/agent/investigate-sandbox.js';
+import { reviewPlan } from '../src/agent/plan.js';
+import { writeInstructions, writePlanInstructions } from '../src/agent/prompt.js';
 import { operationIdSchema } from '../src/contracts/shop-api.js';
 import { REFUND_WITHIN_PAYMENT } from '../src/engine/invariants.js';
 import { createGeminiModel } from '../src/llm/gemini.js';
 import { RequestPacer } from '../src/llm/request-pacer.js';
 import type { ToolClient } from '../src/mcp/client.js';
 import { startSandbox, type Sandbox } from '../src/mock-api/sandbox.js';
-import type { Approval } from '../src/policy/policy-guard.js';
+import { ApprovalGate, type ScopeLimits } from '../src/policy/approval-gate.js';
+import { answerTo, planReply, runApproved, validPlan } from './approved-run.js';
 import {
   FAKE_KEY,
   PRIVATE_THOUGHT,
@@ -20,7 +22,7 @@ import { createOrder, listProducts, payOrder, readPayment, refund, useFakeApi } 
 
 const rules = [REFUND_WITHIN_PAYMENT];
 const ruleId = REFUND_WITHIN_PAYMENT.id;
-const approval: Approval = { operationIds: operationIdSchema.options, actors: ['userA'] };
+const available = { operationIds: operationIdSchema.options, actors: ['userA'] as const };
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -34,16 +36,17 @@ const execute = (...steps: object[]): FakeReply => ({
 const call = (name: string, args?: object): FakeReply => ({ calls: [[name, args]] });
 const minimize = call('minimize_failure', { ruleId });
 
+/** Approves a valid plan first, so the replies and requests here are only those after it. */
 async function investigate(
   replies: Parameters<typeof useFakeGemini>[0],
   options: Partial<SandboxInvestigation> & { bug?: boolean; limits?: Partial<AgentLimits> } = {},
 ) {
-  const gemini = useFakeGemini(replies);
+  const gemini = useFakeGemini([planReply(), ...replies]);
   const events: AgentEvent[] = [];
   const sandboxes = { started: 0, closed: 0 };
   const start = options.startSandbox ?? (() => startSandbox({ duplicateRefund: options.bug ?? true }));
-  const result = await investigateSandbox({
-    approval,
+  const result = await runApproved({
+    available,
     rules,
     askModel: createGeminiModel({ apiKey: FAKE_KEY, model: 'gemini-test', pacer: new RequestPacer(0), retryDelayMs: 1, rateLimitDelayMs: 10 }),
     agentLimits: options.limits,
@@ -66,7 +69,7 @@ async function investigate(
   // The report is the only authority, so every caller sees its answer.
   expect(result.verdict).toBe(result.report.outcome);
   expect(result.rules).toEqual(result.report.rules);
-  return { result, events, sandboxes, ...gemini };
+  return { result, events, sandboxes, requests: gemini.requests.slice(1) };
 }
 
 /** What the tools answered after the request with this number. */
@@ -98,7 +101,7 @@ describe('a complete investigation', () => {
       errorCode: null,
       rules: [{ status: 'violated' }],
       proofs: [{ status: 'verified', minimization: 'one_minimal', verification: { reproduced: 3 } }],
-      usage: { decisions: 7, toolCalls: 7, totalTokens: 700 },
+      usage: { decisions: 8, toolCalls: 7, totalTokens: 700 },
     });
     expect(result.proofs[0]?.steps.map((step) => step.operationId)).toEqual([
       'createOrder',
@@ -174,7 +177,7 @@ describe('a complete investigation', () => {
     });
     const cut = await investigate([execute(createOrder, payOrder), execute(refund(1000), refund(1000))], {
       bug: false,
-      limits: { maxDecisions: 2 },
+      limits: { maxDecisions: 3 },
     });
     expect(cut.result).toMatchObject({
       verdict: 'inconclusive',
@@ -207,7 +210,7 @@ describe('a violation whose proof fails', () => {
 
   /** Gives each tool a fixed list of answers, to reach failures the real tools rarely have. */
   async function runWithTools(replies: FakeReply[], answers: Record<string, (object | Error)[]>) {
-    const gemini = useFakeGemini(replies);
+    const gemini = useFakeGemini([planReply(), ...replies]);
     const called: string[] = [];
     const tools = {
       listTools: async () => [],
@@ -221,7 +224,18 @@ describe('a violation whose proof fails', () => {
       },
     } as unknown as ToolClient;
     const askModel = createGeminiModel({ apiKey: FAKE_KEY, model: 'gemini-test', pacer: new RequestPacer(0) });
-    const result = await runAgent({ tools, askModel, instructions: '' });
+    const gate = new ApprovalGate({ runId: 'run_test' });
+    const limits = { maxRequests: 40, maxTotalRequests: 300, maxReplays: 30, maxDecisions: 25, maxToolCalls: 60, maxTokens: 1, maxDurationMs: 1 };
+    const result = await runAgent({
+      runId: 'run_test',
+      gate,
+      planContext: { rules, ...available, maxRequestsPerOperation: 10, limits },
+      openTools: async () => tools,
+      askModel,
+      onEvent: (event) => {
+        if (event.type === 'approval_requested') gate.decide(answerTo(event.request));
+      },
+    });
     expect(gemini.problems).toEqual([]);
     return { result, proofCalls: called.filter((name) => name === 'minimize_failure').length };
   }
@@ -336,7 +350,7 @@ describe('several tool calls in one reply', () => {
 
 describe('limits', () => {
   it('stops at the decision limit and still proves what was found', async () => {
-    const { result, requests } = await investigate(findBug, { limits: { maxDecisions: 5 } });
+    const { result, requests } = await investigate(findBug, { limits: { maxDecisions: 6 } });
     expect(requests).toHaveLength(5);
     expect(result).toMatchObject({ stopReason: 'decision_limit', verdict: 'bug_verified' });
   });
@@ -369,7 +383,7 @@ describe('limits', () => {
   });
 
   it('can use every decision without hitting the LangGraph step limit', async () => {
-    const replies = Array.from({ length: 25 }, () => call('get_workflow_state'));
+    const replies = Array.from({ length: 24 }, () => call('get_workflow_state'));
     const { result } = await investigate(replies);
     expect(result).toMatchObject({ stopReason: 'decision_limit', usage: { decisions: 25 } });
   });
@@ -382,7 +396,7 @@ describe('limits', () => {
 describe('Gemini problems', () => {
   it('tries again after a temporary error, without changing the conversation', async () => {
     const { result, requests } = await investigate([...findBug.slice(0, 2), 503, 503, ...findBug.slice(2), minimize]);
-    expect(result).toMatchObject({ verdict: 'bug_verified', usage: { decisions: 7 } });
+    expect(result).toMatchObject({ verdict: 'bug_verified', usage: { decisions: 8 } });
     expect(requests).toHaveLength(9);
     expect(requests[3]).toEqual(requests[2]);
   });
@@ -486,7 +500,7 @@ describe('Gemini limits', () => {
     expect(result).toMatchObject({
       verdict: 'bug_verified',
       rateLimit: null,
-      usage: { decisions: 7 },
+      usage: { decisions: 8 },
     });
     expect(requests).toHaveLength(9);
     expect(requests[7]).toEqual(requests[6]);
@@ -627,13 +641,6 @@ describe('safety', () => {
     },
   );
 
-  it('can do nothing without an approval', async () => {
-    const { result } = await investigate([execute(createOrder), 'Done.'], {
-      approval: { operationIds: [], actors: [] },
-    });
-    expect(result).toMatchObject({ verdict: 'inconclusive', rules: [{ status: 'not_tested' }] });
-  });
-
   it('sends no address, key, setting or hint about the bug to Gemini', async () => {
     const { requests } = await investigate([...findBug, minimize]);
     const sent = JSON.stringify(requests);
@@ -645,10 +652,14 @@ describe('safety', () => {
   });
 
   it('explains the rule without suggesting how to break it', () => {
-    const text = writeInstructions(rules, approval).toLowerCase();
-    expect(text).toContain(ruleId);
-    expect(text).toContain('must never exceed the payment amount');
-    expect(text).not.toMatch(/twice|duplicate|repeat|again|second|double|same request|two refunds/);
+    const context = { rules, ...available, maxRequestsPerOperation: 10, limits: {} as ScopeLimits };
+    const review = reviewPlan({ calls: [{ id: '1', name: 'propose_plan', arguments: { ...validPlan } }] }, context);
+    if (!review.ok) throw new Error('The plan should be valid.');
+    for (const text of [writePlanInstructions(context), writeInstructions(review.scope)]) {
+      expect(text).toContain(ruleId);
+      expect(text).toContain('must never exceed the payment amount');
+      expect(text.toLowerCase()).not.toMatch(/twice|duplicate|repeat|again|second|double|same request|two refunds/);
+    }
   });
 
   it('keeps private reasoning and signatures out of results, events and logs', async () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { REFUND_WITHIN_PAYMENT } from '../src/engine/invariants.js';
-import { proveFailure } from '../src/engine/proof.js';
+import { countRequests, proveFailure } from '../src/engine/proof.js';
 import type { StartReplaySandbox } from '../src/engine/replay.js';
 import { findFirstViolation, runWorkflow } from '../src/engine/workflow-runner.js';
 import type { WorkflowStepInput } from '../src/engine/workflow.js';
@@ -164,6 +164,50 @@ describe('uncertain results', () => {
       incompleteReason: 'replay_limit',
     });
     expect(proof.verification.reproduced).toBe(3);
+  });
+
+  it.each([
+    // 7 to reproduce and 3 x 7 to verify. Nothing is left to minimize with.
+    { steps: sevenSteps, maxRequests: 28, sent: 28 },
+    { steps: sevenSteps, maxRequests: 33, sent: 28 },
+    // One removal fits and succeeds, so only 6 steps are verified: 7 + 6 + 3 x 6.
+    { steps: sevenSteps, maxRequests: 34, sent: 31 },
+    // A removal of 3 steps would fit, but if it fails, 3 x 4 for the verification would not.
+    { steps: fourSteps, maxRequests: 18, sent: 16 },
+    { steps: fourSteps, maxRequests: 19, sent: 19 },
+  ])('always verifies 3/3 within $maxRequests requests', async ({ steps, maxRequests, sent }) => {
+    const { start } = trackedSandboxes(() => true);
+    const proof = await proveFailure({ steps, rule, startSandbox: start, maxRequests });
+    expect(proof).toMatchObject({
+      status: 'verified',
+      minimization: { status: 'incomplete', incompleteReason: 'request_limit' },
+      verification: { reproduced: 3, conclusive: 3 },
+    });
+    expect(countRequests(proof.replays)).toBe(sent);
+  });
+
+  it('does not go over the request limit to repeat a failed final replay', async () => {
+    let started = 0;
+    const proof = await proveFailure({
+      steps: fourSteps,
+      rule,
+      maxRequests: 16,
+      startSandbox: async () => {
+        started += 1;
+        if (started === 2) throw new Error('no free port');
+        return startSandbox({ duplicateRefund: true });
+      },
+    });
+    // Two of three is not a proof.
+    expect(proof).toMatchObject({ status: 'inconclusive', verification: { reproduced: 2, conclusive: 2 } });
+    expect(proof.replays).toHaveLength(4);
+  });
+
+  it.each([Number.NaN, 27])('refuses %s requests as too few for a proof', async (maxRequests) => {
+    const { start } = trackedSandboxes(() => true);
+    await expect(
+      proveFailure({ steps: sevenSteps, rule, startSandbox: start, maxRequests }),
+    ).rejects.toThrow(RangeError);
   });
 
   it('rejects a limit too small to prove anything', async () => {

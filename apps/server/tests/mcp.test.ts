@@ -7,7 +7,6 @@ import { openToolSession } from '../src/mcp/client.js';
 import { explainInvalidInput } from '../src/mcp/input-errors.js';
 import { tools, type ToolName } from '../src/mcp/tools.js';
 import { startSandbox } from '../src/mock-api/sandbox.js';
-import { PolicyGuard, type Approval } from '../src/policy/policy-guard.js';
 import {
   createOrder,
   listProducts,
@@ -17,9 +16,10 @@ import {
   refund,
   useFakeApi,
   useSandbox,
+  approveAll,
+  useGuard,
+  type TestApproval,
 } from './helpers.js';
-
-const approveAll: Approval = { operationIds: operationIdSchema.options, actors: ['userA'] };
 
 async function useTools(
   baseUrl: string,
@@ -27,14 +27,13 @@ async function useTools(
     approval = approveAll,
     maxRequests = 40,
     limits,
-  }: { approval?: Approval | null; maxRequests?: number; limits?: Partial<ExecutionLimits> } = {},
+  }: { approval?: TestApproval | null; maxRequests?: number; limits?: Partial<ExecutionLimits> } = {},
 ) {
-  const guard = new PolicyGuard(maxRequests);
-  if (approval) guard.approve(approval);
+  const { guard, setApproval } = useGuard({ approval, maxRequests });
   const investigation = new Investigation({ baseUrl, rules: [REFUND_WITHIN_PAYMENT], limits });
   const client = await openToolSession({ investigation, guard, startSandbox });
   onTestFinished(() => client.close());
-  return { client, guard, investigation };
+  return { client, guard, setApproval, investigation };
 }
 
 /** An API that counts requests, so a test can prove that nothing was sent. */
@@ -262,7 +261,7 @@ describe('Gemini compatibility', () => {
 });
 
 describe('policy guard', () => {
-  it.each<[string, Approval | null]>([
+  it.each<[string, TestApproval | null]>([
     ['nothing is approved', null],
     ['the operation is not approved', { operationIds: ['createOrder'], actors: ['userA'] }],
     ['the actor is not approved', { operationIds: ['listProducts'], actors: ['userB'] }],
@@ -279,22 +278,28 @@ describe('policy guard', () => {
 
   it('allows a request after the backend approves it, without resetting the budget', async () => {
     const { baseUrl } = await useCountingApi();
-    const { client, guard } = await useTools(baseUrl, { maxRequests: 2 });
+    const { client, setApproval } = await useTools(baseUrl, { maxRequests: 2 });
     await client.callTool('execute_request', listProducts);
-    guard.approve({ operationIds: [], actors: [] });
+    setApproval(null);
     expect(await client.callTool('execute_request', listProducts)).toMatchObject({ ok: false });
-    guard.approve(approveAll);
+    setApproval(approveAll);
     expect(await client.callTool('execute_request', listProducts)).toMatchObject({
       output: { step: 2, remainingRequests: 0 },
     });
   });
 
-  it('ignores later changes to the approval object', () => {
-    const operationIds: Approval['operationIds'][number][] = ['listProducts'];
-    const guard = new PolicyGuard(1);
-    guard.approve({ operationIds, actors: ['userA'] });
-    operationIds.push('createRefund');
-    expect(() => guard.reserve('createRefund', 'userA')).toThrow('not approved');
+  it('counts each operation separately, and a refusal costs nothing', () => {
+    const { guard } = useGuard({ maxRequests: 5, maxRequestsPerOperation: 2 });
+    guard.reserve('createRefund', 'userA');
+    guard.reserve('createRefund', 'userA');
+    expect(() => guard.reserve('createRefund', 'userA')).toThrow('reached its limit of 2');
+    expect(guard.remainingRequests).toBe(3);
+    expect(guard.reserve('listProducts', 'userA')).toBe(3);
+  });
+
+  it('allows nothing when an operation limit is not a number', () => {
+    const { guard } = useGuard({ maxRequestsPerOperation: Number.NaN });
+    expect(() => guard.reserve('listProducts', 'userA')).toThrow('reached its limit');
   });
 
   it('enforces the limit when requests arrive together', async () => {
@@ -319,8 +324,9 @@ describe('policy guard', () => {
   });
 
   it.each([Number.NaN, -1, 1.5, Infinity])('does not accept %s as a limit', (limit) => {
-    expect(() => new PolicyGuard(limit)).toThrow(RangeError);
-    expect(() => new PolicyGuard(1, limit)).toThrow(RangeError);
+    expect(() => useGuard({ maxRequests: limit })).toThrow(RangeError);
+    expect(() => useGuard({ maxReplays: limit })).toThrow(RangeError);
+    expect(() => useGuard({ maxTotalRequests: limit })).toThrow(RangeError);
   });
 
   it('applies the timeout and response size limits', async () => {
