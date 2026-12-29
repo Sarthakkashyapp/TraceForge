@@ -141,7 +141,7 @@ describe('a complete investigation', () => {
       proofs: [],
       closingText: 'I found a serious bug.',
     });
-    expect(events).toContainEqual({ type: 'tool', name: 'minimize_failure', result: 'NO_VIOLATION' });
+    expect(events).toContainEqual({ type: 'tool', name: 'minimize_failure', result: 'NO_VIOLATION', ok: false, durationMs: expect.any(Number) });
   });
 
   const claim = 'I refunded it twice. The second refund was refused, so the rule is tested and passed.';
@@ -617,6 +617,8 @@ describe('safety', () => {
       name: 'execute_request',
       result: 'INVALID_INPUT',
       invalidFields: ['capture', '(other)'],
+      ok: false,
+      durationMs: expect.any(Number),
     });
   });
 
@@ -636,7 +638,7 @@ describe('safety', () => {
       const { requests, events } = await investigate([{ calls: [[name]] }, 'Done.']);
       expect(resultsIn(requests[1])).toMatchObject([{ error: { code: 'UNKNOWN_TOOL' } }]);
       expect(events.filter((event) => event.type === 'tool')).toEqual([
-        { type: 'tool', name: 'unknown_tool', result: 'UNKNOWN_TOOL' },
+        { type: 'tool', name: 'unknown_tool', result: 'UNKNOWN_TOOL', ok: false, durationMs: expect.any(Number) },
       ]);
     },
   );

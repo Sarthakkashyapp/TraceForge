@@ -5,13 +5,23 @@ import { streamCheck } from './stream-check.js';
 
 /** Lets browser code from our own website read responses. */
 function allowWebOrigin(webOrigin: string): RequestHandler {
-  return (_req, res, next) => {
+  return (req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', webOrigin);
-    next();
+    if (req.method !== 'OPTIONS') return next();
+    // A browser asks first before it sends JSON to another address.
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Max-Age', '600');
+    res.status(204).end();
   };
 }
 
 const handleError: ErrorRequestHandler = (error, _req, res, next) => {
+  // Set by express.json() for text that is not JSON or is too long.
+  if (!res.headersSent && (error?.status === 400 || error?.status === 413)) {
+    res.status(error.status).json({ error: { code: 'INVALID_BODY', message: 'The request body is not valid.' } });
+    return;
+  }
   console.error('API error:', error);
   if (res.headersSent) return next(error);
   res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Unexpected server error.' } });
@@ -22,6 +32,7 @@ export function createApi(
   config: Pick<Config, 'WEB_ORIGIN'>,
   stream: RequestHandler = streamCheck(),
   geminiCheck?: RequestHandler,
+  runs?: RequestHandler,
 ): Express {
   const specification = buildOpenApiDocument();
   const app = express();
@@ -36,6 +47,7 @@ export function createApi(
     res.json(specification);
   });
   app.get('/api/stream-check', stream);
+  if (runs) app.use('/api/runs', runs);
   if (geminiCheck) app.post('/api/internal/gemini-check', geminiCheck);
 
   app.use((_req, res) => {

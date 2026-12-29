@@ -74,15 +74,32 @@ interface ProofAttempt {
   requests: number;
 }
 
-/** Safe to log or show: our own names, numbers and codes only, never reasoning or arguments. */
+/** One request to the disposable shop and its answer, as our own code recorded them. */
+export type Exchange = Pick<ToolOutput<'execute_request'>, 'actor' | 'request' | 'response'>;
+
+/**
+ * Safe to log or show: our own names, numbers and codes, never Gemini's reasoning. An exchange
+ * holds shop data and values chosen by Gemini, so show it as plain text.
+ */
 export type AgentEvent =
   /** For the user who decides. Its text was written by Gemini, so show it as plain text. */
   | { type: 'approval_requested'; request: ApprovalRequest }
   | { type: 'approval_decided'; status: ApprovalStatus; decidedAt: string | null }
   | { type: 'plan_invalid'; attempt: number; problems: string[] }
-  | { type: 'decision'; number: number; totalTokens: number; toolCalls: number }
-  | { type: 'retry'; errorCode: string; rateLimit: RateLimitInfo | null; waitMs: number }
-  | { type: 'tool'; name: ToolName | 'unknown_tool'; operationId?: string; result: string; invalidFields?: string[] }
+  | { type: 'decision'; number: number; tokens: number; totalTokens: number; toolCalls: number; latencyMs: number }
+  | { type: 'retry'; errorCode: string; rateLimit: RateLimitInfo | null; waitMs: number; latencyMs: number | null }
+  | { type: 'model_failed'; errorCode: string; latencyMs: number | null }
+  | {
+      type: 'tool';
+      name: ToolName | 'unknown_tool';
+      /** An error code, an HTTP status, or what a replay or proof showed. */
+      result: string;
+      ok: boolean;
+      durationMs: number;
+      operationId?: string;
+      invalidFields?: string[];
+      exchange?: Exchange;
+    }
   | { type: 'stopped'; reason: StopReason; errorCode: string | null }
   | { type: 'fallback_proof'; ruleId: string };
 
@@ -154,8 +171,16 @@ function refuseTracing(): void {
 function describeResult(result: ToolResult<ToolName>): string {
   if (!result.ok) return result.error.code;
   if ('response' in result.output) return String(result.output.response.status);
+  if ('outcome' in result.output) return result.output.outcome;
+  if ('minimization' in result.output) return result.output.status;
   return 'ok';
 }
+
+const toExchange = ({ actor, request, response }: ToolOutput<'execute_request'>): Exchange => ({
+  actor,
+  request,
+  response,
+});
 
 /** Gemini can invent any text as a tool name, so events show only names from our own list. */
 const eventToolName = (name: string) =>
@@ -241,15 +266,24 @@ export function createAgentGraph(options: AgentOptions) {
             errorCode: error.code,
             rateLimit: error.rateLimit ?? null,
             waitMs,
+            latencyMs: error.latencyMs,
           }),
       });
       const totalTokens = state.totalTokens + reply.totalTokens;
-      onEvent({ type: 'decision', number: decisions, totalTokens, toolCalls: reply.calls.length });
+      onEvent({
+        type: 'decision',
+        number: decisions,
+        tokens: reply.totalTokens,
+        totalTokens,
+        toolCalls: reply.calls.length,
+        latencyMs: reply.latencyMs,
+      });
       return { reply, update: { decisions, totalTokens } };
     } catch (error) {
       if (isInterruptedNow()) return { reply: null, update: { decisions, ...stop(interruption()) } };
       if (error instanceof GeminiError) {
         const rateLimit = error.rateLimit ?? null;
+        onEvent({ type: 'model_failed', errorCode: error.code, latencyMs: error.latencyMs });
         return { reply: null, update: { decisions, rateLimit, ...stop('model_error', error.code) } };
       }
       throw error;
@@ -356,6 +390,7 @@ export function createAgentGraph(options: AgentOptions) {
       if (call.name === 'execute_request') requests += 1;
 
       let result: ToolResult<ToolName>;
+      const startedAt = performance.now();
       try {
         result = await tools.callTool(call.name as ToolName, call.arguments);
       } catch {
@@ -368,6 +403,9 @@ export function createAgentGraph(options: AgentOptions) {
         name: eventToolName(call.name),
         ...(result.ok && typeof operationId === 'string' && { operationId }),
         result: describeResult(result),
+        ok: result.ok,
+        durationMs: Math.round(performance.now() - startedAt),
+        ...(result.ok && 'response' in result.output && { exchange: toExchange(result.output) }),
         ...(!result.ok &&
           result.error.fields && { invalidFields: result.error.fields.map(({ field }) => field) }),
       });
@@ -402,7 +440,15 @@ export function createAgentGraph(options: AgentOptions) {
         if (signal?.aborted) break;
         if (status !== 'violated' || !needsProof(ruleId, state.proofs, state.requests)) continue;
         onEvent({ type: 'fallback_proof', ruleId });
+        const startedAt = performance.now();
         const proof = await tools.callTool('minimize_failure', { ruleId });
+        onEvent({
+          type: 'tool',
+          name: 'minimize_failure',
+          result: describeResult(proof),
+          ok: proof.ok,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
         if (proof.ok) proofs.push({ proof: proof.output, requests: state.requests });
         else errorCode ??= proof.error.code;
       }

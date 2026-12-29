@@ -7,7 +7,19 @@ import type { AskModel } from '../llm/gemini.js';
 import type { Sandbox } from '../mock-api/sandbox.js';
 import type { SeededBugs } from '../mock-api/shop-state.js';
 import type { ApprovalRequest, DecisionResult } from '../policy/approval-gate.js';
-import type { FinalStatus, FinishedRun, RunEvent, RunStore } from '../store/run-store.js';
+import type { FinalStatus, FinishedRun, RunEvent, RunStore, StoredEvent } from '../store/run-store.js';
+import { summarizeEvents } from './run-metrics.js';
+
+/** Each run costs Gemini requests, which all visitors share. */
+export const DEFAULT_MAX_ACTIVE_RUNS = 3;
+export const DEFAULT_MAX_STARTS_PER_HOUR = 20;
+
+export class RunLimitError extends Error {
+  constructor(readonly code: 'TOO_MANY_ACTIVE_RUNS' | 'TOO_MANY_STARTS') {
+    super(code);
+    this.name = 'RunLimitError';
+  }
+}
 
 export interface RunManagerOptions {
   store: RunStore;
@@ -15,6 +27,10 @@ export interface RunManagerOptions {
   createModel: () => AskModel;
   startShop: (bugs: SeededBugs) => Promise<Sandbox>;
   limits?: Pick<SandboxInvestigation, 'agentLimits' | 'approvalTtlMs' | 'requestLimits'>;
+  maxActiveRuns?: number;
+  maxStartsPerHour?: number;
+  /** Gets one line of JSON when a run ends: numbers and codes only, no content. */
+  log?: (line: string) => void;
 }
 
 function finalStatus(stopReason: StopReason): FinalStatus {
@@ -29,21 +45,47 @@ function finalStatus(stopReason: StopReason): FinalStatus {
 export class RunManager {
   readonly #options: RunManagerOptions;
   readonly #active = new Map<string, { run: SandboxRun; cancel: () => void; finished: Promise<void> }>();
+  readonly #listeners = new Map<string, Set<() => void>>();
+  /** Runs that are being saved but are not active yet. */
+  #starting = 0;
+  #recentStarts: number[] = [];
 
   constructor(options: RunManagerOptions) {
     this.#options = options;
   }
 
-  /** Starts a run and returns its ID. Rejects, and starts nothing, if the run cannot be saved. */
+  /** Starts a run and returns its ID. Rejects, and starts nothing, over a limit or if it cannot be saved. */
   async start(bugs: SeededBugs): Promise<string> {
-    const { store, createModel, startShop, limits } = this.#options;
-    const id = `run_${randomUUID()}`;
-    await store.createRun({ id, bugs, createdAt: new Date().toISOString() });
+    const { maxActiveRuns = DEFAULT_MAX_ACTIVE_RUNS, maxStartsPerHour = DEFAULT_MAX_STARTS_PER_HOUR } = this.#options;
+    if (this.#active.size + this.#starting >= maxActiveRuns) throw new RunLimitError('TOO_MANY_ACTIVE_RUNS');
+    const now = Date.now();
+    this.#recentStarts = this.#recentStarts.filter((startedAt) => now - startedAt < 3_600_000);
+    if (this.#recentStarts.length >= maxStartsPerHour) throw new RunLimitError('TOO_MANY_STARTS');
+    // Counted before the first `await`, so parallel requests cannot share the last place.
+    this.#recentStarts.push(now);
+    this.#starting += 1;
+    try {
+      const id = `run_${randomUUID()}`;
+      await this.#options.store.createRun({ id, bugs, createdAt: new Date().toISOString() });
+      this.#run(id, bugs);
+      return id;
+    } finally {
+      this.#starting -= 1;
+    }
+  }
+
+  #run(id: string, bugs: SeededBugs): void {
+    const { store, createModel, startShop, limits, log = () => {} } = this.#options;
 
     const controller = new AbortController();
     let request: ApprovalRequest | null = null;
     let lastNumber = 0;
-    const number = (event: RunEvent) => ({ number: ++lastNumber, at: new Date().toISOString(), event });
+    const events: StoredEvent[] = [];
+    const number = (event: RunEvent) => {
+      const entry = { number: ++lastNumber, at: new Date().toISOString(), event };
+      events.push(entry);
+      return entry;
+    };
 
     // One write after another, so the saved order is the real order. After a failed write
     // nothing more is saved, and the run stops: history with a hole would be misleading.
@@ -61,7 +103,7 @@ export class RunManager {
         const approval = { ...request, status, decidedAt };
         changes = { approval, ...(status === 'approved' && { status: 'running' as const }) };
       }
-      writes = writes.then(() => store.addEvent(id, entry, changes));
+      writes = writes.then(() => store.addEvent(id, entry, changes)).then(() => this.#notify(id));
       writes.catch((error: unknown) => {
         if (storageFailed) return;
         storageFailed = true;
@@ -105,10 +147,30 @@ export class RunManager {
         console.error(`Saving the result of ${id} failed:`, error);
       } finally {
         this.#active.delete(id);
+        this.#notify(id);
+        const { errorCode } = result;
+        log(JSON.stringify({ run: id, status, errorCode, stopReason: report?.stopReason ?? null, ...summarizeEvents(events) }));
       }
     };
     this.#active.set(id, { run, cancel: () => controller.abort(), finished: finish() });
-    return id;
+  }
+
+  isActive(runId: string): boolean {
+    return this.#active.has(runId);
+  }
+
+  /** Calls the listener whenever something new was saved, or the run ended. Returns "stop". */
+  subscribe(runId: string, listener: () => void): () => void {
+    const listeners = this.#listeners.get(runId) ?? new Set();
+    this.#listeners.set(runId, listeners.add(listener));
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) this.#listeners.delete(runId);
+    };
+  }
+
+  #notify(runId: string): void {
+    this.#listeners.get(runId)?.forEach((listener) => listener());
   }
 
   /** Passes the user's answer to the run's approval gate. Null if the run is not active. */

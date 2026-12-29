@@ -38,6 +38,9 @@ export type GeminiErrorCode =
  * The original error is dropped because it may quote the API key.
  */
 export class GeminiError extends Error {
+  /** How long the failed request took, without the wait for a turn. Null if it was never sent. */
+  latencyMs: number | null = null;
+
   constructor(
     readonly code: GeminiErrorCode,
     readonly providerStatus?: number,
@@ -61,6 +64,13 @@ async function errorForResponse(response: Response, apiKey: string): Promise<Gem
   return new GeminiError('GEMINI_REJECTED', status);
 }
 
+function toGeminiError(error: unknown): GeminiError {
+  if (error instanceof GeminiError) return error;
+  if (error instanceof SyntaxError) return new GeminiError('GEMINI_BAD_RESPONSE');
+  const timedOut = error instanceof Error && error.name === 'TimeoutError';
+  return new GeminiError(timedOut ? 'GEMINI_TIMEOUT' : 'GEMINI_UNREACHABLE');
+}
+
 /**
  * Sends one request and returns the unchecked JSON. Never logs anything.
  * Every Gemini request goes through here, so none can skip the pacer.
@@ -69,9 +79,12 @@ async function postInteraction(
   apiKey: string,
   request: Record<string, unknown>,
   { pacer, signal, timeoutMs }: { pacer: RequestPacer; signal: AbortSignal; timeoutMs: number },
-): Promise<unknown> {
+): Promise<{ body: unknown; latencyMs: number }> {
+  let sentAt: number | null = null;
+  const latency = () => (sentAt === null ? null : Math.round(performance.now() - sentAt));
   try {
     await pacer.waitForTurn(signal);
+    sentAt = performance.now();
     const response = await fetch(INTERACTIONS_URL, {
       method: 'POST',
       headers: {
@@ -86,12 +99,12 @@ async function postInteraction(
       redirect: 'error',
     });
     if (!response.ok) throw await errorForResponse(response, apiKey);
-    return await response.json();
+    const body: unknown = await response.json();
+    return { body, latencyMs: latency()! };
   } catch (error) {
-    if (error instanceof GeminiError) throw error;
-    if (error instanceof SyntaxError) throw new GeminiError('GEMINI_BAD_RESPONSE');
-    const timedOut = error instanceof Error && error.name === 'TimeoutError';
-    throw new GeminiError(timedOut ? 'GEMINI_TIMEOUT' : 'GEMINI_UNREACHABLE');
+    const failure = toGeminiError(error);
+    failure.latencyMs = latency();
+    throw failure;
   }
 }
 
@@ -121,7 +134,7 @@ export async function generateText({
   timeoutMs,
   pacer = geminiPacer,
 }: GeminiRequest) {
-  const body = await postInteraction(
+  const { body } = await postInteraction(
     apiKey,
     { model, input: prompt, generation_config: { thinking_level: 'low' } },
     { pacer, signal: AbortSignal.timeout(timeoutMs), timeoutMs },
@@ -172,6 +185,8 @@ export interface ModelReply {
   calls: ToolCall[];
   text: string;
   totalTokens: number;
+  /** Google's answer time for the request that succeeded, without waits and retries. */
+  latencyMs: number;
 }
 
 export type AskModel = (request: ModelRequest) => Promise<ModelReply>;
@@ -201,7 +216,7 @@ export const toolResultStep = (call: ToolCall, result: unknown): OpaqueStep => (
   result: [{ type: 'text', text: JSON.stringify(result) }],
 });
 
-function parseToolTurn(body: unknown): ModelReply {
+function parseToolTurn(body: unknown): Omit<ModelReply, 'latencyMs'> {
   const turn = toolTurnSchema.safeParse(body);
   if (!turn.success) throw new GeminiError('GEMINI_BAD_RESPONSE');
   // The parsed copy lacks unknown fields such as signatures, so keep the original steps.
@@ -293,9 +308,14 @@ export function createGeminiModel({
       generation_config: { thinking_level: thinkingLevel, max_output_tokens: maxOutputTokens },
     };
     for (let earlierTries = 0; ; earlierTries += 1) {
+      let answeredAfterMs: number | null = null;
       try {
-        return parseToolTurn(await postInteraction(apiKey, request, { pacer, signal, timeoutMs }));
+        const { body, latencyMs } = await postInteraction(apiKey, request, { pacer, signal, timeoutMs });
+        answeredAfterMs = latencyMs;
+        return { ...parseToolTurn(body), latencyMs };
       } catch (error) {
+        // An answer that we could not use also took time.
+        if (error instanceof GeminiError) error.latencyMs ??= answeredAfterMs;
         const delays = { retryDelayMs, rateLimitDelayMs, maxWaitMs };
         const delay = waitBeforeRetry(error, earlierTries, delays);
         if (delay === null || retriesLeft === 0) throw error;
