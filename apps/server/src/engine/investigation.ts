@@ -20,6 +20,14 @@ export interface Attempt {
   checks: InvariantResult[];
 }
 
+/** Everything recorded about one run, as plain data. */
+export interface RunEvidence {
+  attempts: readonly Attempt[];
+  /** Full evidence of replays and proofs. Each plan maps back to this run's step numbers. */
+  replays: readonly { plan: ReplayPlan; replay: ReplayRecord }[];
+  proofs: readonly { plan: ReplayPlan; proof: ProofResult }[];
+}
+
 /** True when the request may have changed the API, but we cannot tell. */
 export function outcomeIsUncertain({ step, record, error }: Omit<Attempt, 'checks'>): boolean {
   if (!operations[step.operationId].changesState) return false;
@@ -33,7 +41,7 @@ export function outcomeIsUncertain({ step, record, error }: Omit<Attempt, 'check
  * runWorkflow runs a list of steps that is known in advance. Here the next step is
  * chosen after seeing the last response, and a failed step does not end the run.
  */
-export class Investigation {
+export class Investigation implements RunEvidence {
   readonly state: TrackedState = createTrackedState();
   /** Full evidence of replays and proofs. Each plan maps back to this run's step numbers. */
   readonly replays: { plan: ReplayPlan; replay: ReplayRecord }[] = [];

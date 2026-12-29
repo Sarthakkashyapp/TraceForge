@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { MockUser, OperationId } from '../contracts/shop-api.js';
-import { Investigation } from '../engine/investigation.js';
+import { Investigation, type RunEvidence } from '../engine/investigation.js';
 import type { InvariantRule } from '../engine/invariants.js';
 import { DEFAULT_MAX_REPLAYS } from '../engine/proof.js';
 import type { ExecutionLimits } from '../engine/workflow.js';
@@ -22,6 +22,8 @@ import {
 export const DEFAULT_MAX_REQUESTS_PER_OPERATION = 10;
 
 export interface SandboxInvestigation {
+  /** Set by a caller that must know the ID before the run starts. Otherwise a new one is made. */
+  runId?: string;
   /**
    * Creates the shop, with settings that stay in the backend. Called only after approval.
    * Every request goes to the address it returns, which nothing checks, so only trusted
@@ -52,6 +54,8 @@ export type SandboxResult = Omit<AgentResult, 'rules'> & {
   runId: string;
   rules: RunReport['rules'];
   report: RunReport;
+  /** Everything recorded. It can quote internal errors, so show the report instead. */
+  evidence: RunEvidence;
 };
 
 export interface SandboxRun {
@@ -72,7 +76,7 @@ export function startInvestigation(options: SandboxInvestigation): SandboxRun {
   if (!Number.isInteger(maxRequestsPerOperation) || maxRequestsPerOperation < 1) {
     throw new RangeError('The limit per operation must be a whole number of 1 or more.');
   }
-  const runId = `run_${randomUUID()}`;
+  const { runId = `run_${randomUUID()}` } = options;
   const maxReplays = DEFAULT_MAX_REPLAYS;
   const gate = new ApprovalGate({ runId, ttlMs: options.approvalTtlMs, signal });
   const guard = new PolicyGuard({
@@ -126,7 +130,9 @@ export function startInvestigation(options: SandboxInvestigation): SandboxRun {
         signal,
       });
       const report = buildRunReport(investigation, result, gate.record);
-      return { ...result, runId, verdict: report.outcome, rules: report.rules, report };
+      const { attempts, replays, proofs } = investigation;
+      const evidence = { attempts, replays, proofs };
+      return { ...result, runId, verdict: report.outcome, rules: report.rules, report, evidence };
     } finally {
       gate.close();
       try {

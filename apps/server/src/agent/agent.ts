@@ -78,7 +78,7 @@ interface ProofAttempt {
 export type AgentEvent =
   /** For the user who decides. Its text was written by Gemini, so show it as plain text. */
   | { type: 'approval_requested'; request: ApprovalRequest }
-  | { type: 'approval_decided'; status: ApprovalStatus }
+  | { type: 'approval_decided'; status: ApprovalStatus; decidedAt: string | null }
   | { type: 'plan_invalid'; attempt: number; problems: string[] }
   | { type: 'decision'; number: number; totalTokens: number; toolCalls: number }
   | { type: 'retry'; errorCode: string; rateLimit: RateLimitInfo | null; waitMs: number }
@@ -289,7 +289,10 @@ export function createAgentGraph(options: AgentOptions) {
    */
   function approval(): Update {
     while (gate.status === 'pending') interrupt({ waitingFor: 'approval' });
-    if (gate.status) onEvent({ type: 'approval_decided', status: gate.status });
+    if (gate.record) {
+      const { status, decidedAt } = gate.record;
+      onEvent({ type: 'approval_decided', status, decidedAt });
+    }
     const reason = refusal();
     return reason ? stop(reason) : {};
   }

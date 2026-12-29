@@ -163,10 +163,12 @@ describe('waiting for the user', () => {
     const controller = new AbortController();
     const { signal } = controller;
     const gate = new ApprovalGate({ runId: 'run_gap', signal });
-    // The plan is read right after the check. Cancel at the first moment other code could run.
+    // After the decision, the plan is read right after the last check. Cancel at the first
+    // moment other code could run.
+    let decided = false;
     Object.defineProperty(gate, 'record', {
       get: () => {
-        queueMicrotask(() => controller.abort());
+        if (decided) queueMicrotask(() => controller.abort());
         return Reflect.get(ApprovalGate.prototype, 'record', gate);
       },
     });
@@ -183,6 +185,7 @@ describe('waiting for the user', () => {
       },
       onEvent: (event) => {
         if (event.type === 'approval_requested') gate.decide(answerTo(event.request));
+        if (event.type === 'approval_decided') decided = true;
       },
     });
     expect(cancelledAtCreation).toEqual([false]);
