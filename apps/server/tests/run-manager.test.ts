@@ -44,7 +44,11 @@ class FailingStore extends InMemoryRunStore {
   }
 }
 
-function useManager(replies: FakeReply[], limits: RunManagerOptions['limits'] = {}) {
+function useManager(
+  replies: FakeReply[],
+  limits: RunManagerOptions['limits'] = {},
+  options: Pick<RunManagerOptions, 'startLimits' | 'log' | 'saveRetryDelaysMs'> = {},
+) {
   const gemini = useFakeGemini(replies);
   const store = new FailingStore();
   const shops = { started: 0, open: 0, statusAtFirst: '' };
@@ -62,6 +66,8 @@ function useManager(replies: FakeReply[], limits: RunManagerOptions['limits'] = 
       return { ...shop, close: async () => { shops.open -= 1; await shop.close(); } };
     },
     limits,
+    saveRetryDelaysMs: [1, 1, 1],
+    ...options,
   });
   const waiting = (id: string) =>
     vi.waitFor(async () => {
@@ -275,15 +281,114 @@ describe('when saving fails', () => {
     expect(typesOf(await store.listEvents(id)).slice(-2)).toEqual(['decision', 'run_finished']);
   });
 
-  it('survives a result that cannot be saved', async () => {
+  it('tries again to save the result, and saves it once', async () => {
+    quiet();
+    const { manager, store, answer, shops } = useManager([planReply(), refundTwice, minimize]);
+    const finishRun = vi.spyOn(store, 'finishRun');
+    finishRun.mockRejectedValueOnce(new Error('no database')).mockRejectedValueOnce(new Error('no database'));
+    const id = await manager.start({ duplicateRefund: true }, starter);
+    await answer(id, 'approve');
+    await manager.finished(id);
+    expect(finishRun).toHaveBeenCalledTimes(3);
+    expect(await store.getRun(id)).toMatchObject({
+      status: 'completed',
+      errorCode: null,
+      report: { outcome: 'bug_verified' },
+    });
+    expect(await store.getEvidence(id)).not.toBeNull();
+    const events = await store.listEvents(id);
+    expect(events.map(({ number }) => number)).toEqual(events.map((_, index) => index + 1));
+    expect(typesOf(events).filter((type) => type === 'run_finished')).toHaveLength(1);
+    expect(shops.open).toBe(0);
+  });
+
+  it('does not save again if only the answer of the database was lost', async () => {
+    quiet();
+    const lines: string[] = [];
+    const { manager, store, answer } = useManager([planReply()], {}, { log: (line) => lines.push(line) });
+    const save = store.finishRun.bind(store);
+    const finishRun = vi.spyOn(store, 'finishRun').mockImplementation(async (...args) => {
+      await save(...args);
+      throw new Error('connection lost');
+    });
+    const id = await manager.start({ duplicateRefund: true }, starter);
+    await answer(id, 'reject');
+    await manager.finished(id);
+    expect(finishRun).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(lines[0]!).saved).toBe(true);
+    expect((await store.getRun(id))!.status).toBe('completed');
+    expect(typesOf(await store.listEvents(id)).filter((type) => type === 'run_finished')).toHaveLength(1);
+  });
+
+  it('keeps the end that a restarted backend saved in the meantime', async () => {
     const errors = quiet();
-    const { manager, store, answer } = useManager([planReply()]);
+    const lines: string[] = [];
+    const { manager, store, answer } = useManager([planReply()], {}, { log: (line) => lines.push(line) });
+    const save = store.finishRun.bind(store);
+    const finishRun = vi.spyOn(store, 'finishRun').mockImplementation(async (runId, result) => {
+      const lastEvent = { ...result.lastEvent, at: '2027-01-01T00:00:00.000Z' };
+      await save(runId, { ...result, status: 'failed', errorCode: 'RUN_INTERRUPTED', lastEvent });
+      throw new Error('connection lost');
+    });
+    const id = await manager.start({ duplicateRefund: true }, starter);
+    await answer(id, 'reject');
+    await manager.finished(id);
+    expect(finishRun).toHaveBeenCalledTimes(1);
+    expect(await store.getRun(id)).toMatchObject({ errorCode: 'RUN_INTERRUPTED' });
+    expect(JSON.stringify(errors.mock.calls)).toContain('ended by someone else');
+    expect(JSON.parse(lines[0]!).saved).toBe(false);
+  });
+
+  it('gives up after the last attempt, says so, and frees the place', async () => {
+    const errors = quiet();
+    const lines: string[] = [];
+    const options = { startLimits: { maxActiveRuns: 1 }, log: (line: string) => lines.push(line) };
+    const { manager, store, answer } = useManager([planReply(), planReply()], {}, options);
+    const finishRun = vi.spyOn(store, 'finishRun');
     store.failFinish = true;
     const id = await manager.start({ duplicateRefund: true }, starter);
     await answer(id, 'reject');
     await manager.finished(id);
-    expect(errors).toHaveBeenCalled();
+    expect(finishRun).toHaveBeenCalledTimes(4);
+    expect(errors.mock.calls.at(-1)![0]).toBe(
+      `Gave up saving the result of ${id}. It stays unfinished until the backend restarts.`,
+    );
+    expect(JSON.parse(lines[0]!)).toMatchObject({ run: id, saved: false });
+    expect(manager.isActive(id)).toBe(false);
     expect(manager.cancel(id)).toBe(false);
+
+    store.failFinish = false;
+    const next = await manager.start({ duplicateRefund: true }, starter);
+    await answer(next, 'reject');
+    await manager.finished(next);
+    expect(JSON.parse(lines[1]!)).toMatchObject({ run: next, saved: true });
+  });
+
+  it.each(['approve', 'reject'] as const)('allows nothing new while the result of "%s" is being saved', async (decision) => {
+    quiet();
+    const options = { startLimits: { maxActiveRuns: 1 }, saveRetryDelaysMs: Array.from({ length: 400 }, () => 10) };
+    const replies = decision === 'approve' ? [planReply(), refundTwice, minimize] : [planReply()];
+    const { manager, store, waiting, shops, requests } = useManager(replies, {}, options);
+    const finishRun = vi.spyOn(store, 'finishRun');
+    store.failFinish = true;
+    const id = await manager.start({ duplicateRefund: true }, starter);
+    const request = await waiting(id);
+    manager.decide(id, answerTo(request, decision));
+    await vi.waitFor(() => expect(finishRun).toHaveBeenCalled(), { timeout: 5_000 });
+
+    const before = { shops: shops.started, requests: requests.length };
+    expect(shops.open).toBe(0);
+    expect(manager.isActive(id)).toBe(true);
+    for (const again of ['approve', 'reject'] as const) {
+      expect(manager.decide(id, answerTo(request, again))).toMatchObject({ ok: false, code: 'ALREADY_DECIDED' });
+    }
+    await expect(manager.start({ duplicateRefund: true }, starter)).rejects.toMatchObject({ code: 'TOO_MANY_ACTIVE_RUNS' });
+    // Too late to cancel: the run has its result, and that is what gets saved.
+    manager.cancel(id);
+    store.failFinish = false;
+    await manager.finished(id);
+    expect({ shops: shops.started, requests: requests.length }).toEqual(before);
+    expect((await store.getRun(id))!.status).toBe('completed');
   });
 
   it('saves an unexpected error as a failed run without its text', async () => {

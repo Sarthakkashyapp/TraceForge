@@ -31,7 +31,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-type Options = Partial<Pick<RunManagerOptions, 'limits' | 'startLimits' | 'log'>> &
+type Options = Partial<Pick<RunManagerOptions, 'limits' | 'startLimits' | 'saveRetryDelaysMs' | 'log'>> &
   Partial<Pick<RunRoutesOptions, 'keepAliveMs' | 'maxOpenStreams' | 'maxStreamMs' | 'behindCloudflare'>> & { withoutKey?: boolean };
 
 /** The real API over HTTP with a fake Gemini. */
@@ -315,9 +315,24 @@ describe('reconnecting', () => {
     await vi.waitFor(async () => expect((await readEvents(`${url}/${id}/events`)).status).toBe(200));
   });
 
-  it('ends the stream when the result cannot be saved', async () => {
+  it('sends the end to an open page once a failed save works again', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { url, start, waitFor, manager, store } = await useRunApi([planReply()]);
+    const { url, start, waitFor, manager, store } = await useRunApi([planReply()], { saveRetryDelaysMs: [50] });
+    vi.spyOn(store, 'finishRun').mockRejectedValueOnce(new Error('no database'));
+    const id = await start();
+    await waitFor(id, 'waiting_for_approval');
+    const stream = readEvents(`${url}/${id}/events`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    manager!.cancel(id);
+    const types = (await stream).events.map(({ event }) => event.type);
+    expect(types.filter((type) => type === 'run_finished')).toHaveLength(1);
+    expect(types.at(-1)).toBe('run_finished');
+    await waitFor(id, 'cancelled');
+  });
+
+  it('ends the stream when saving the result was given up', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { url, start, waitFor, manager, store } = await useRunApi([planReply()], { saveRetryDelaysMs: [1, 1] });
     vi.spyOn(store, 'finishRun').mockRejectedValue(new Error('no database'));
     const id = await start();
     await waitFor(id, 'waiting_for_approval');
@@ -846,7 +861,7 @@ describe('observability', () => {
     expect(report.usage.totalTokens).toBe(300);
 
     await vi.waitFor(() => expect(lines).toHaveLength(1));
-    expect(JSON.parse(lines[0]!)).toEqual({ run: id, status: 'completed', errorCode: null, stopReason: 'proof_verified', ...metrics });
+    expect(JSON.parse(lines[0]!)).toEqual({ run: id, status: 'completed', errorCode: null, saved: true, stopReason: 'proof_verified', ...metrics });
   });
 
   it('shows a failed model call and a proof that code started', async () => {

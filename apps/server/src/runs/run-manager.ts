@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import type { AgentEvent, StopReason } from '../agent/agent.js';
 import { startInvestigation, type SandboxInvestigation, type SandboxRun } from '../agent/investigate-sandbox.js';
 import { operationIdSchema } from '../contracts/shop-api.js';
@@ -12,6 +13,9 @@ import type { UsageLedger } from '../store/usage-ledger.js';
 import { summarizeEvents } from './run-metrics.js';
 import { StartLimits, type Starter, type StartLimitOptions } from './start-limits.js';
 
+/** Waits between attempts to save the end of a run: about ten minutes in total. */
+const SAVE_RETRY_DELAYS_MS = [1_000, 5_000, 15_000, 30_000, ...Array.from({ length: 9 }, () => 60_000)];
+
 export interface RunManagerOptions {
   store: RunStore;
   /** A model counts its own retries, so every run gets a new one. */
@@ -21,6 +25,7 @@ export interface RunManagerOptions {
   startShop: (bugs: SeededBugs) => Promise<Sandbox>;
   limits?: Pick<SandboxInvestigation, 'agentLimits' | 'approvalTtlMs' | 'requestLimits'>;
   startLimits?: Partial<StartLimitOptions>;
+  saveRetryDelaysMs?: readonly number[];
   /** Gets one line of JSON when a run ends: numbers and codes only, no content. */
   log?: (line: string) => void;
 }
@@ -129,19 +134,48 @@ export class RunManager {
       if (storageFailed) result = { ...result, status: 'failed', errorCode: 'STORAGE_FAILED' };
       const { status, report } = result;
       const lastEvent = number({ type: 'run_finished', status, outcome: report?.outcome ?? null });
-      try {
-        await store.finishRun(id, { ...result, lastEvent });
-      } catch (error) {
-        console.error(`Saving the result of ${id} failed:`, error);
-      } finally {
-        this.#active.delete(id);
-        freePlace();
-        this.#notify(id);
-        const { errorCode } = result;
-        log(JSON.stringify({ run: id, status, errorCode, stopReason: report?.stopReason ?? null, ...summarizeEvents(events) }));
-      }
+      // Still active while this retries, so an open page learns the result by itself. The agent
+      // and the shop have ended, and the approval gate has closed, so nothing can run again.
+      const saved = await this.#saveResult(id, { ...result, lastEvent });
+      this.#active.delete(id);
+      freePlace();
+      this.#notify(id);
+      const { errorCode } = result;
+      const { stopReason = null } = report ?? {};
+      log(JSON.stringify({ run: id, status, errorCode, saved, stopReason, ...summarizeEvents(events) }));
     };
     this.#active.set(id, { run, cancel: () => controller.abort(), finished: finish() });
+  }
+
+  /**
+   * Saves the end of a run and tries again if that fails. Never rejects. False if it was given
+   * up: the saved run then stays unfinished until the next start of the backend ends it.
+   */
+  async #saveResult(id: string, result: FinishedRun): Promise<boolean> {
+    const { store, saveRetryDelaysMs: delays = SAVE_RETRY_DELAYS_MS } = this.#options;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if (attempt > 0) {
+          // An attempt can succeed although its answer was lost. It must not be repeated then.
+          const run = await store.getRun(id);
+          if (run?.finishedAt === result.lastEvent.at) return true;
+          if (!run || run.finishedAt) {
+            console.error(`The result of ${id} was not saved: the run is missing or was ended by someone else.`);
+            return false;
+          }
+        }
+        await store.finishRun(id, result);
+        return true;
+      } catch (error) {
+        console.error(`Saving the result of ${id} failed (attempt ${attempt + 1} of ${delays.length + 1}):`, error);
+        const delay = delays[attempt];
+        if (delay === undefined) {
+          console.error(`Gave up saving the result of ${id}. It stays unfinished until the backend restarts.`);
+          return false;
+        }
+        await wait(delay);
+      }
+    }
   }
 
   isActive(runId: string): boolean {

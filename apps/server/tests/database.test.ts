@@ -132,8 +132,8 @@ describe.skipIf(!url)('PostgreSQL', { timeout: 60_000 }, () => {
     expect(await restarted.getRun('done')).toEqual(done);
   });
 
-  it('keeps a whole investigation with its 3/3 proof for the next backend', async () => {
-    const store = await openStore();
+  /** Runs one approved investigation with a fake Gemini. Call `finished` for its end. */
+  const investigate = async (store: PrismaRunStore, saveRetryDelaysMs?: number[]) => {
     const ledger = new PrismaUsageLedger(database);
     const { requests } = useFakeGemini([
       planReply(),
@@ -151,6 +151,7 @@ describe.skipIf(!url)('PostgreSQL', { timeout: 60_000 }, () => {
           pacer: new BudgetedPacer({ ledger, caller, shared: new RequestPacer(0) }),
         }),
       startShop: (bugs) => startSandbox(bugs),
+      ...(saveRetryDelaysMs && { saveRetryDelaysMs }),
     });
     const id = await manager.start({ duplicateRefund: true }, { ownerId: 'user_anna', visitor: '198.51.100.77' });
     const approval = await vi.waitFor(
@@ -162,8 +163,63 @@ describe.skipIf(!url)('PostgreSQL', { timeout: 60_000 }, () => {
       { timeout: 20_000 },
     );
     const { approvalId, fingerprint } = approval;
-    expect(manager.decide(id, { runId: id, approvalId, fingerprint, decision: 'approve' })).toMatchObject({ ok: true });
-    await manager.finished(id);
+    return {
+      id,
+      requests,
+      approve: () => {
+        const answer = { runId: id, approvalId, fingerprint, decision: 'approve' };
+        expect(manager.decide(id, answer)).toMatchObject({ ok: true });
+      },
+      finished: () => manager.finished(id),
+    };
+  };
+  const countRows = async (runId: string) => ({
+    ends: (await new PrismaRunStore(database).listEvents(runId)).filter(({ event }) => event.type === 'run_finished').length,
+    reports: await database.runReport.count({ where: { runId } }),
+    evidence: await database.runEvidence.count({ where: { runId } }),
+  });
+
+  it('saves the result after a failed final save, without a restart', async () => {
+    const store = await openStore();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => errors.mockRestore());
+    const run = await investigate(store, Array.from({ length: 200 }, () => 100));
+    // The last table that the final save writes to. Everything before it must be undone.
+    await database.$executeRaw`ALTER TABLE run_evidence RENAME TO run_evidence_away`;
+    try {
+      run.approve();
+      await vi.waitFor(() => expect(JSON.stringify(errors.mock.calls)).toContain('attempt 2'), { timeout: 30_000 });
+      expect(await store.getRun(run.id)).toMatchObject({ status: 'running', finishedAt: null, report: null });
+      expect((await store.listEvents(run.id)).some(({ event }) => event.type === 'run_finished')).toBe(false);
+    } finally {
+      await database.$executeRaw`ALTER TABLE run_evidence_away RENAME TO run_evidence`;
+    }
+    await run.finished();
+    expect(await store.getRun(run.id)).toMatchObject({ status: 'completed', report: { outcome: 'bug_verified' } });
+    expect(await countRows(run.id)).toEqual({ ends: 1, reports: 1, evidence: 1 });
+    expect(await store.interruptUnfinishedRuns()).toBe(0);
+  });
+
+  it('does not save a result twice if only the answer was lost', async () => {
+    const store = await openStore();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => errors.mockRestore());
+    const save = store.finishRun.bind(store);
+    const finishRun = vi.spyOn(store, 'finishRun').mockImplementation(async (...args) => {
+      await save(...args);
+      throw new Error('connection lost');
+    });
+    const run = await investigate(store, [1, 1]);
+    run.approve();
+    await run.finished();
+    expect(finishRun).toHaveBeenCalledTimes(1);
+    expect(await countRows(run.id)).toEqual({ ends: 1, reports: 1, evidence: 1 });
+  });
+
+  it('keeps a whole investigation with its 3/3 proof for the next backend', async () => {
+    const { id, requests, approve, finished } = await investigate(await openStore());
+    approve();
+    await finished();
 
     const next = new PrismaRunStore(connectAgain());
     const run = await next.getRun(id);
