@@ -4,8 +4,13 @@ services:
     name: traceforge-api
     runtime: node
     plan: free
-    # TypeScript is a development dependency and is needed to build.
-    buildCommand: npm ci --include=dev --workspace @traceforge/server && npm run build --workspace @traceforge/server
+    # TypeScript and Prisma's command-line tool are development dependencies and are needed to build.
+    # The last step updates the database tables. The free plan has no pre-deploy command, so this
+    # runs at the end of the build. If it fails, the deployment stops and the old version stays live.
+    buildCommand: >-
+      npm ci --include=dev --workspace @traceforge/server
+      && npm run build --workspace @traceforge/server
+      && npm run db:migrate --workspace @traceforge/server
     startCommand: npm run start --workspace @traceforge/server
     healthCheckPath: /api/health
     # Deployments start only when we ask for one.
@@ -18,6 +23,15 @@ services:
         sync: false
       # Secret. Set it in the Render dashboard, never here.
       - key: GEMINI_API_KEY
+        sync: false
+      # Secret. PostgreSQL through the pooled address. The backend does not start without it.
+      - key: DATABASE_URL
+        sync: false
+      # Secret. The direct address of the same database, used only by the migration.
+      - key: DIRECT_URL
+        sync: false
+      # Clerk's public key for checking sign-ins. Without it, nobody can sign in.
+      - key: CLERK_JWT_KEY
         sync: false
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
