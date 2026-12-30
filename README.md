@@ -30,15 +30,6 @@ TraceForge is an AI agent that helps backend developers and QA engineers find bu
 | **Repository** | https://github.com/Sarthakkashyapp/TraceForge |
 | **Demo Video** | [Face-Camera Project Demonstration (14 Minutes)](https://drive.google.com/file/d/1RbmlGez4opWJAKI6Qyj_nrmUrOJjea82/view?usp=drive_link) |
 
-### Screenshots
-
-| Screen | Image |
-|--------|-------|
-| Choosing a shop | *Placeholder: to be added* |
-| Approving the plan | *Placeholder: to be added* |
-| Live timeline | *Placeholder: to be added* |
-| Verified bug report | *Placeholder: to be added* |
-
 ### Demo Access
 
 There are no shared demo credentials. You can create your own account on the site.
