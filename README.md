@@ -28,7 +28,7 @@ TraceForge is an AI agent that helps backend developers and QA engineers find bu
 | **Frontend** | https://traceforge-pearl.vercel.app |
 | **Backend** | https://traceforge-api-tir4.onrender.com (API only, with no home page: use the [health check](https://traceforge-api-tir4.onrender.com/api/health)) |
 | **Repository** | https://github.com/Sarthakkashyapp/TraceForge |
-| **Demo Video** | *Placeholder: 2–5 minute face-cam video to be added* |
+| **Demo Video** | [Face-Camera Project Demonstration (14 Minutes)](https://drive.google.com/file/d/1RbmlGez4opWJAKI6Qyj_nrmUrOJjea82/view?usp=drive_link) |
 
 ### Screenshots
 
